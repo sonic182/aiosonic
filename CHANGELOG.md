@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- A request that is cancelled or times out (`asyncio.timeout`, task cancellation, `Timeouts(request_timeout=...)`) closes its connection instead of returning it to the pool. Before, a keep-alive connection reused from an earlier request went back to the pool with the response still pending, so the next request on it could receive the previous request's response, or time out when the server never answered.
+
 ## [1.4.1] 2026-11-04
 
 ### Fixed
