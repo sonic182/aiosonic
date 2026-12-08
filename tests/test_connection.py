@@ -252,17 +252,25 @@ async def test_connect_reopens_when_scheme_changes_on_same_host(mocker):
 
 async def _late_answer_server():
     async def handle(reader, writer):
-        while True:
-            try:
+        try:
+            while True:
                 head = await reader.readuntil(b"\r\n\r\n")
-            except (asyncio.IncompleteReadError, ConnectionResetError):
-                return
-            path = head.split(b" ")[1]
-            if path == b"/slow":
-                await asyncio.sleep(0.5)
-            body = b"response for " + path
-            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body))
-            await writer.drain()
+                path = head.split(b" ")[1]
+                body = b"response for " + path
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body))
+                if path == b"/slow-headers":
+                    await asyncio.sleep(0.5)
+                elif path == b"/slow-body":
+                    writer.write(body[:5])
+                    await writer.drain()
+                    await asyncio.sleep(0.5)
+                    body = body[5:]
+                writer.write(body)
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
 
     server = await asyncio.start_server(handle, "127.0.0.1", 0)
     return server, f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
@@ -270,20 +278,23 @@ async def _late_answer_server():
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(5)
-@pytest.mark.parametrize("timeout_kind", ["cancel", "request_timeout"])
-async def test_timed_out_request_on_reused_connection_does_not_leak_response(timeout_kind):
+@pytest.mark.parametrize(
+    "timeout_kind, slow_path",
+    [("cancel", "/slow-headers"), ("request_timeout", "/slow-headers"), ("cancel", "/slow-body")],
+)
+async def test_timed_out_request_on_reused_connection_does_not_leak_response(timeout_kind, slow_path):
     server, url = await _late_answer_server()
-    connector = TCPConnector(pool_configs={":default": PoolConfig(size=1)})
-    try:
-        async with aiosonic.HTTPClient(connector=connector) as client:
+    client = aiosonic.HTTPClient(connector=TCPConnector(pool_configs={":default": PoolConfig(size=1)}))
+    async with server:
+        try:
             await client.get(url + "/first")
             with pytest.raises((asyncio.TimeoutError, RequestTimeout)):
                 if timeout_kind == "cancel":
-                    await asyncio.wait_for(client.get(url + "/slow"), 0.1)
+                    await asyncio.wait_for(client.get(url + slow_path), 0.1)
                 else:
-                    await client.get(url + "/slow", timeouts=aiosonic.Timeouts(request_timeout=0.1))
+                    await client.get(url + slow_path, timeouts=aiosonic.Timeouts(request_timeout=0.1))
             await asyncio.sleep(0.6)
             response = await asyncio.wait_for(client.get(url + "/after"), 1)
             assert await response.text() == "response for /after"
-    finally:
-        server.close()
+        finally:
+            await client.aclose()
