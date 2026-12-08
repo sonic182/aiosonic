@@ -371,7 +371,9 @@ class Connection:
 
     async def __aexit__(self, exc_type: None, exc: None, tb: None) -> None:
         """Release connection."""
-        if self.keep and not exc:
+        if exc_type is not None:
+            self.keep = False
+        if self.keep:
             self.key = self.temp_key
         else:
             self.key = None
