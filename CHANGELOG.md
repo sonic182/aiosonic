@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] 2026-12-09
+
 ### Fixed
 - A request that is cancelled or times out (`asyncio.timeout`, task cancellation, `Timeouts(request_timeout=...)`) closes its connection instead of returning it to the pool. Before, a keep-alive connection reused from an earlier request went back to the pool with the response still pending, so the next request on it could receive the previous request's response, or time out when the server never answered.
 
@@ -597,7 +599,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - https
 
 
-[Unreleased]: https://github.com/sonic182/aiosonic/compare/1.4.1..HEAD
+[Unreleased]: https://github.com/sonic182/aiosonic/compare/1.4.2..HEAD
+[1.4.2]: https://github.com/sonic182/aiosonic/compare/1.4.1..1.4.2
 [1.4.1]: https://github.com/sonic182/aiosonic/compare/1.4.0..1.4.1
 [1.4.0]: https://github.com/sonic182/aiosonic/compare/1.3.3..1.4.0
 [1.3.3]: https://github.com/sonic182/aiosonic/compare/1.3.2..1.3.3
