@@ -2,6 +2,7 @@
 
 import asyncio
 import gc
+import platform
 import weakref
 from typing import Optional, Union
 
@@ -442,6 +443,7 @@ async def test_caller_framing_headers_follow_the_body_sent(
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(platform.python_implementation() != "CPython", reason="needs reference counting")
 async def test_retried_response_is_freed_when_dropped() -> None:
     """Free a response that needed a retry as soon as it is dropped, without waiting for a garbage collection."""
     connections = []

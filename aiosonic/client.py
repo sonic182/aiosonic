@@ -1258,6 +1258,7 @@ class HTTPClient:
                     response = await _retry_after_disconnect(
                         partial(self._send_once, spec), spec.method, spec.body, first_drop
                     )
+                    first_drop.__traceback__ = None
                 finally:
                     first_drop = None
             response.history = history
