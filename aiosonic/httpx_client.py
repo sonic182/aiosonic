@@ -13,6 +13,7 @@ Example:
 """
 
 from __future__ import annotations
+import asyncio
 from codecs import getincrementaldecoder
 from contextlib import aclosing, asynccontextmanager
 from datetime import timedelta
@@ -23,7 +24,7 @@ from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional,
 
 from aiosonic.auth import Auth, AuthType
 from aiosonic.base_client import BaseClient
-from aiosonic.client import HeadersType, HttpHeaders, HTTPClient, HttpResponse
+from aiosonic.client import _YIELD_EVERY_LINES, HeadersType, HttpHeaders, HTTPClient, HttpResponse
 from aiosonic.connectors import TCPConnector
 from aiosonic.exceptions import HTTPStatusError, ResponseNotRead, StreamConsumed
 from aiosonic.multipart import MultipartFile, MultipartForm
@@ -277,6 +278,7 @@ class Response:
     async def aiter_lines(self) -> AsyncIterator[str]:
         """Iterate over the decoded body line by line, without the line terminators."""
         pending: List[str] = []
+        lines_since_sleep = 0
         async with aclosing(self.aiter_text()) as texts:
             async for text in texts:
                 pending.append(text)
@@ -285,6 +287,11 @@ class Response:
                     pending = [lines.pop()]
                     for line in lines:
                         yield line.removesuffix("\r")
+                    lines_since_sleep += len(lines)
+                    if lines_since_sleep >= _YIELD_EVERY_LINES:
+                        lines_since_sleep = 0
+                        # A MiB of short lines is too many to give without letting other tasks run.
+                        await asyncio.sleep(0)
         tail = "".join(pending)
         if tail:
             yield tail.removesuffix("\r")

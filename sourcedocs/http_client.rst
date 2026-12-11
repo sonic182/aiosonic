@@ -51,7 +51,7 @@ Streaming and timeouts
 
 - ``stream()`` releases the connection when the block ends, even if the body was not fully read.
 - ``iter_bytes()`` decompresses gzip and deflate bodies, but not over HTTP/2; ``read_chunks()`` keeps returning the bytes as received.
-- ``iter_bytes()`` gives the body in pieces of at most 64 KiB, also when a small compressed body decompresses to a big one, and lets other tasks run between them. ``iter_lines()`` reads the body through it.
+- ``iter_bytes()`` gives the body in pieces of at most 64 KiB, also when a small compressed body decompresses to a big one, and lets other tasks run at least once per MiB. ``iter_lines()`` reads the body through it.
 - ``timeouts.sock_read`` only covers waiting for the status line, not the body; the body of a ``stream()`` response has no read timeout, so a stalled server holds its connection until the response is closed.
 
 Client cleanup

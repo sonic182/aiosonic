@@ -819,8 +819,32 @@ async def test_iter_lines(http_serv):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_iter_bytes_limits_pieces_of_decompressed_body(http_serv):
+async def test_iter_lines_lets_other_tasks_run_between_many_lines(http_serv, mocker):
+    """iter_lines lets other tasks run once it gave many lines, even without reading more of the body."""
+    mocker.patch("aiosonic.client._YIELD_EVERY_LINES", 2)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with aiosonic.HTTPClient() as client:
+            res = await client.get(http_serv + "/lines")
+            ticks_seen = {line: ticks async for line in res.iter_lines()}
+    finally:
+        ticker.cancel()
+    assert ticks_seen["three"] > ticks_seen["two"] == ticks_seen["one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_iter_bytes_limits_pieces_of_decompressed_body(http_serv, mocker):
     """A small gzip body that decompresses to a big one comes in pieces of 64 KiB, other tasks running in between."""
+    mocker.patch("aiosonic.client._YIELD_EVERY", 65536)
     ticks = 0
 
     async def tick():

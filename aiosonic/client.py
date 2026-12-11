@@ -60,6 +60,8 @@ _HTTP_RESPONSE_STATUS_LINE = re.compile(r"HTTP/(?P<version>\d(?:\.\d)?) (?P<code
 _CHARSET_RGX = re.compile(r"charset=(?P<charset>[\w-]*);?")
 _CHUNK_SIZE = 1024 * 4  # 4kilobytes
 _STREAM_CHUNK_SIZE = 1024 * 64
+_YIELD_EVERY = 1024 * 1024
+_YIELD_EVERY_LINES = 1024 * 64
 CRLF = "\r\n"
 dlogger = get_debug_logger()
 
@@ -351,26 +353,29 @@ class HttpResponse:
     async def iter_bytes(self) -> AsyncIterator[bytes]:
         """Iterate over the body, decompressing gzip and deflate bodies as they arrive.
 
-        The body is given in pieces of at most 64 KiB, and other tasks get to run between them, whatever the size
-        of what was received or of what it decompresses to.
+        The body is given in pieces of at most 64 KiB, and other tasks get to run at least once per MiB given,
+        whatever the size of what was received or of what it decompresses to.
         """
+        size_since_sleep = 0
         if self.body or not self._has_pending_body():
             for data in _split_chunk(self.body):
                 yield data
-                # Let other tasks run: iter_lines() never awaits, so a big body would block the event loop.
-                await asyncio.sleep(0)
+                size_since_sleep += len(data)
+                if size_since_sleep >= _YIELD_EVERY:
+                    size_since_sleep = 0
+                    # Let other tasks run: iter_lines() never awaits, so a big body would block the event loop.
+                    await asyncio.sleep(0)
             return
         decompressor = get_decompressor(self.compressed, self.max_decompressed_size)
-        size_since_sleep = 0
         async with aclosing(self.read_chunks()) as chunks:
             async for chunk in chunks:
                 pieces = decompressor.feed_pieces(chunk, _STREAM_CHUNK_SIZE) if decompressor else _split_chunk(chunk)
                 for data in pieces:
                     yield data
                     size_since_sleep += len(data)
-                    if size_since_sleep >= _STREAM_CHUNK_SIZE:
+                    if size_since_sleep >= _YIELD_EVERY:
                         size_since_sleep = 0
-                        # One small chunk can decompress to many pieces: let other tasks run every 64 KiB given.
+                        # One small chunk can decompress to many pieces: let other tasks run every MiB given.
                         await asyncio.sleep(0)
         if decompressor:
             tail = decompressor.flush()
@@ -381,6 +386,7 @@ class HttpResponse:
         """Iterate over the decoded body line by line, without the line terminators."""
         decoder = getincrementaldecoder(self._get_encoding())(errors="replace")
         pending: List[str] = []
+        lines_since_sleep = 0
         async with aclosing(self.iter_bytes()) as chunks:
             async for data in chunks:
                 text = decoder.decode(data)
@@ -390,6 +396,11 @@ class HttpResponse:
                     pending = [lines.pop()]
                     for line in lines:
                         yield line.removesuffix("\r")
+                    lines_since_sleep += len(lines)
+                    if lines_since_sleep >= _YIELD_EVERY_LINES:
+                        lines_since_sleep = 0
+                        # A MiB of short lines is too many to give without letting other tasks run.
+                        await asyncio.sleep(0)
         pending.append(decoder.decode(b"", final=True))
         tail = "".join(pending)
         if tail:
