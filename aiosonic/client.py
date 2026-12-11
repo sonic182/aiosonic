@@ -357,6 +357,7 @@ class HttpResponse:
         if self.body or not self._has_pending_body():
             for data in _split_chunk(self.body):
                 yield data
+                # Let other tasks run: iter_lines() never awaits, so a big body would block the event loop.
                 await asyncio.sleep(0)
             return
         decompressor = get_decompressor(self.compressed, self.max_decompressed_size)
