@@ -15,7 +15,9 @@ if TYPE_CHECKING:
 class Auth:
     """Base class of authentication schemes.
 
-    Subclass it and implement :meth:`apply` to add the credentials a request needs.
+    Subclass it and implement :meth:`apply` to add the credentials a request needs. The headers it adds or
+    changes, whatever their names, are not sent to another host, nor from https to http, when following a
+    redirect.
     """
 
     def apply(self, headers: HeadersType, method: str, url: str) -> None:

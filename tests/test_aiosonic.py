@@ -819,6 +819,67 @@ async def test_iter_lines(http_serv):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_iter_lines_lets_other_tasks_run_between_many_lines(http_serv, mocker):
+    """iter_lines lets other tasks run once it gave many lines, even without reading more of the body."""
+    mocker.patch("aiosonic.client._YIELD_EVERY_LINES", 2)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with aiosonic.HTTPClient() as client:
+            res = await client.get(http_serv + "/lines")
+            ticks_seen = {line: ticks async for line in res.iter_lines()}
+    finally:
+        ticker.cancel()
+    assert ticks_seen["three"] > ticks_seen["two"] == ticks_seen["one"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_iter_bytes_limits_pieces_of_decompressed_body(http_serv, mocker):
+    """A small gzip body that decompresses to a big one comes in pieces of 64 KiB, other tasks running in between."""
+    mocker.patch("aiosonic.client._YIELD_EVERY", 65536)
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with aiosonic.HTTPClient() as client:
+            for stream in (True, False):
+                res = await client.request(http_serv + "/long_lines_gzip", "GET", stream=stream)
+                sizes, ticks_seen = [], []
+                async for chunk in res.iter_bytes():
+                    sizes.append(len(chunk))
+                    ticks_seen.append(ticks)
+                assert sizes == [65536] * 4 + [3395]
+                assert len(set(ticks_seen)) == len(sizes)
+    finally:
+        ticker.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_iter_lines_joins_lines_split_between_pieces(http_serv):
+    """iter_lines gives whole lines when a line, or its CRLF, is split between pieces of the body."""
+    async with aiosonic.HTTPClient() as client:
+        for stream in (True, False):
+            res = await client.request(http_serv + "/long_lines_gzip", "GET", stream=stream)
+            assert [line async for line in res.iter_lines()] == ["a" * 65535, "b" * 200000, "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_head_and_options(http_serv):
     """HEAD gives no body and does not hang, OPTIONS is sent with its method."""
     async with aiosonic.HTTPClient() as client:
@@ -1042,6 +1103,35 @@ def test_redirect_to_other_host_drops_credentials():
     assert headers["X-Keep"] == "1"
 
 
+@pytest.mark.parametrize(
+    "current_url, location, kept",
+    [
+        ("https://first.example/", "https://other.example/x", False),
+        ("https://first.example/", "http://first.example/x", False),
+        ("https://first.example/", "/x", True),
+        ("http://first.example/", "https://first.example/x", True),
+    ],
+)
+def test_redirect_drops_headers_of_the_auth_like_credentials(current_url, location, kept):
+    """The headers the auth of the request added leave with Authorization, on another host or an https downgrade."""
+    client = aiosonic.HTTPClient()
+    headers = HttpHeaders({"Authorization": "Bearer abc", "X-Api-Key": "key", "X-Signature": "sig", "X-Keep": "1"})
+
+    client._handle_redirect(
+        current_urlparsed=urlparse(current_url),
+        headers=headers,
+        response=_redirect_response(302, location),
+        max_redirects=5,
+        method="GET",
+        body=b"",
+        transfer_chunked=False,
+        auth_headers=frozenset({"authorization", "x-api-key", "x-signature"}),
+    )
+
+    assert [name in headers for name in ("Authorization", "X-Api-Key", "X-Signature")] == [kept] * 3
+    assert headers["X-Keep"] == "1"
+
+
 def _response_setting_cookie(set_cookie: str) -> HttpResponse:
     response = HttpResponse()
     response._update_cookies(("Set-Cookie", set_cookie))
@@ -1067,6 +1157,14 @@ def _follow_redirect(client, headers, current_url: str, location: str):
     )
 
 
+def test_malformed_set_cookie_is_ignored():
+    """A Set-Cookie header that can not be parsed is skipped, and the other cookies of the response are kept."""
+    response = _response_setting_cookie("bad/name=1")
+    assert not response.cookies
+    response._update_cookies(("Set-Cookie", "sid=abc; Path=/"))
+    assert {name: morsel.value for name, morsel in response.cookies.items()} == {"sid": "abc"}
+
+
 def test_cookie_jar_merges_responses_and_sends_all_cookies():
     """Cookies of different responses are kept together and sent in one Cookie header without attributes."""
     client = aiosonic.HTTPClient(handle_cookies=True)
@@ -1082,6 +1180,60 @@ def test_cookie_jar_merges_responses_and_sends_all_cookies():
     headers = HttpHeaders()
     client._add_cookies_to_request("example.com", headers)
     assert headers["Cookie"] == "b=2"
+
+
+def test_cookie_with_unreadable_expires_is_kept():
+    """An expires date that can not be converted, like a year that overflows, does not fail the request."""
+    client = aiosonic.HTTPClient(handle_cookies=True)
+    for expires in (
+        "Wed, 21 Oct 99999999999999999999 07:28:00 GMT",
+        "Wed, 21 Oct 2099 99999999999999999999:28:00 GMT",
+        "not a date",
+    ):
+        client._save_new_cookies("example.com", _response_setting_cookie(f'a=1; expires="{expires}"'))
+        assert client.cookies_map.pop("example.com")["a"].value == "1"
+
+
+async def _serve_chunked_with_cookie(set_cookie: str):
+    async def receive(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: " + set_cookie.encode() + b"\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    return await asyncio.start_server(receive, "127.0.0.1", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_chunked_response_with_overflowing_cookie_expires():
+    """A chunked response setting a cookie with an overflowing expires date is returned and can be read."""
+    server = await _serve_chunked_with_cookie('a=1; expires="Wed, 21 Oct 99999999999999999999 07:28:00 GMT"')
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with aiosonic.HTTPClient(handle_cookies=True) as client:
+            res = await client.get(url)
+            assert await res.content() == b"ok"
+            assert client.cookies_map["127.0.0.1"]["a"].value == "1"
+            assert client.connector.pools[":default"].is_all_free()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_error_saving_cookies_releases_the_response(mocker):
+    """A chunked response whose cookies can not be saved gives its connection back to the pool."""
+    mocker.patch("aiosonic.client._cookie_expired", side_effect=OverflowError)
+    server = await _serve_chunked_with_cookie("a=1")
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with aiosonic.HTTPClient(handle_cookies=True) as client:
+            with pytest.raises(OverflowError) as excinfo:
+                await client.get(url)
+            assert excinfo.value.__traceback__ is not None
+            assert client.connector.pools[":default"].is_all_free()
 
 
 def test_redirect_same_host_keeps_cookies_given_by_the_user():

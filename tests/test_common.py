@@ -1,5 +1,6 @@
 import gzip
 import zlib
+from array import array
 from urllib.parse import urlparse
 
 import pytest
@@ -10,10 +11,11 @@ from aiosonic.compression import (
     DEFAULT_MAX_DECOMPRESSED_SIZE,
     DEFLATE_WBITS,
     GZIP_WBITS,
+    BoundedDecompressor,
     decompress_bounded,
 )
 from aiosonic.exceptions import DecompressionError, HttpParsingError, MissingWriterException
-from aiosonic.http_parser import add_header, add_headers
+from aiosonic.http_parser import add_header, add_headers, get_url_parsed, setup_body_request, validate_method
 
 
 def test_headers_retrival():
@@ -71,6 +73,19 @@ def test_add_header_replace():
     assert headers == [("user-agent", "wathever")]
 
 
+@pytest.mark.parametrize("buffer", [bytearray(b"data"), memoryview(b"data"), array("B", b"data")])
+def test_setup_body_request_copies_mutable_buffers(buffer):
+    """Test the body to send is bytes, never the caller's buffer, which may change before it is sent."""
+    headers = HttpHeaders()
+    immutable = b"data"
+
+    body = setup_body_request(buffer, headers)
+
+    assert type(body) is bytes and body == immutable
+    assert headers == {"Content-Type": "text/plain", "Content-Length": "4"}
+    assert setup_body_request(immutable, HttpHeaders()) is immutable
+
+
 def test_add_header_rejects_crlf_in_value():
     """Test that CRLF in a header value is rejected."""
     with pytest.raises(ValueError):
@@ -109,6 +124,30 @@ def test_add_header_allows_normal_values():
         "Content-Type": "text/html; charset=utf-8",
         "X-Tabbed": "value\twith\ttab",
     }
+
+
+@pytest.mark.parametrize("method", ["GET", "patch", "M-SEARCH", "VERSION-CONTROL"])
+def test_validate_method_allows_tokens(method):
+    """Test that standard and extension methods, in any case, still pass."""
+    validate_method(method)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "",
+        "GET ",
+        "GET\n",
+        "GET\r\nX-Injected: pwned\r\n\r\nGET",
+        "GET /other HTTP/1.1\r\nX-Ignore:",
+        "GET\t/other",
+        "G\u00c9T",
+    ],
+)
+def test_validate_method_rejects_non_tokens(method):
+    """Test that a method which is not a token, like one with spaces or CR/LF, is rejected."""
+    with pytest.raises(ValueError):
+        validate_method(method)
 
 
 def test_prepare_request_headers_rejects_crlf_injection(mocker):
@@ -180,6 +219,15 @@ def test_hostname_parse():
     hostname = "gnosisespaña.es"
     port = 443
     assert aiosonic.client._get_hostname(hostname, port) == "xn--gnosisespaa-beb.es"
+
+
+@pytest.mark.parametrize("char", ["\x00", "\x1f", " ", "\x7f", "\xa0", "\u3000"])
+def test_get_url_parsed_rejects_invalid_host(char):
+    """A host with a control character or whitespace is refused, the rest of the url may have them."""
+    with pytest.raises(ValueError, match="invalid url host"):
+        get_url_parsed(f"http://127.0.0.1{char}.localhost:8080/")
+    assert get_url_parsed(f"http://user@bücher.example:8080/a{char}b?c={char}").hostname == "bücher.example"
+    assert get_url_parsed("http://[::1]:8080/").hostname == "::1"
 
 
 def test_handle_redirect_strips_credentials_on_cross_host():
@@ -296,6 +344,25 @@ def test_decompress_bounded_deflate_rejects_bomb():
     compressed = zlib.compress(b"\x00" * 1_000_000, level=9)
     with pytest.raises(DecompressionError):
         decompress_bounded(compressed, DEFLATE_WBITS, 1_000)
+
+
+def test_feed_pieces_limits_the_size_of_each_piece():
+    """Test that feed_pieces gives the output in pieces of the asked size, also with data after the gzip stream."""
+    payload = b"\n" * 1_000_000
+    decompressor = BoundedDecompressor(GZIP_WBITS, len(payload))
+    pieces = list(decompressor.feed_pieces(gzip.compress(payload) + b"trailing data", 65536))
+    assert max(len(piece) for piece in pieces) == 65536
+    assert b"".join(pieces) + decompressor.flush() == payload
+    assert list(decompressor.feed_pieces(b"more trailing data", 65536)) == []
+
+
+def test_feed_pieces_rejects_bomb():
+    """Test that feed_pieces stops with DecompressionError once the output would exceed the size limit."""
+    decompressor = BoundedDecompressor(GZIP_WBITS, 100_000)
+    pieces = decompressor.feed_pieces(gzip.compress(b"\x00" * 1_000_000, compresslevel=9), 65536)
+    assert len(next(pieces)) == 65536
+    with pytest.raises(DecompressionError):
+        next(pieces)
 
 
 def test_set_body_enforces_max_decompressed_size():

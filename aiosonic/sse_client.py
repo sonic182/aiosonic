@@ -6,6 +6,7 @@ from typing import AsyncIterator, Dict, Optional, Set, Union
 
 from aiosonic.client import HeadersType, HTTPClient, HttpHeaders
 from aiosonic.exceptions import SSEConnectionError, SSEParsingError
+from aiosonic.http_parser import validate_method
 
 # TYPES
 from aiosonic.sse_config import RequestConfig
@@ -263,7 +264,11 @@ class SSEClient:
         Usage:
           - `sse_conn = await client.connect(url, method="POST", json=data)`
           - `async with client.connect(url, method="POST", json=data) as sse_conn:`
+
+        Raises:
+            ValueError: When ``method`` is not an http token, like one with spaces or line breaks.
         """
+        validate_method(method)
         # Convert headers to dict format
         if headers is None:
             headers_dict = {}

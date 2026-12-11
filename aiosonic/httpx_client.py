@@ -13,6 +13,7 @@ Example:
 """
 
 from __future__ import annotations
+import asyncio
 from codecs import getincrementaldecoder
 from contextlib import aclosing, asynccontextmanager
 from datetime import timedelta
@@ -21,9 +22,9 @@ from json import loads
 from ssl import SSLContext
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
-from aiosonic.auth import AuthType
+from aiosonic.auth import Auth, AuthType
 from aiosonic.base_client import BaseClient
-from aiosonic.client import HeadersType, HttpHeaders, HTTPClient, HttpResponse
+from aiosonic.client import _YIELD_EVERY_LINES, HeadersType, HttpHeaders, HTTPClient, HttpResponse
 from aiosonic.connectors import TCPConnector
 from aiosonic.exceptions import HTTPStatusError, ResponseNotRead, StreamConsumed
 from aiosonic.multipart import MultipartFile, MultipartForm
@@ -52,6 +53,20 @@ class UseClientDefault:
 
 
 USE_CLIENT_DEFAULT = UseClientDefault()
+
+
+class _NoAuth(Auth):
+    """Auth of the requests made with ``auth=None``.
+
+    It adds nothing, and being an auth given to the request it keeps :class:`aiosonic.HTTPClient` from falling
+    back to the credentials of the url or of its ``auths``, which is what it does with None.
+    """
+
+    def apply(self, headers: HeadersType, method: str, url: str) -> None:
+        pass
+
+
+_NO_AUTH = _NoAuth()
 
 
 def to_timeouts(timeout: TimeoutType) -> Timeouts:
@@ -240,11 +255,10 @@ class Response:
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         """Iterate over the body, decompressing gzip and deflate bodies as they arrive."""
-        if self._read:
-            if self._response.body:
-                yield self._response.body
+        if not self._read:
+            self._start_stream()
+        elif not self._response.body:
             return
-        self._start_stream()
         async with aclosing(self._response.iter_bytes()) as chunks:
             async for chunk in chunks:
                 yield chunk
@@ -263,14 +277,24 @@ class Response:
 
     async def aiter_lines(self) -> AsyncIterator[str]:
         """Iterate over the decoded body line by line, without the line terminators."""
-        pending = ""
+        pending: List[str] = []
+        lines_since_sleep = 0
         async with aclosing(self.aiter_text()) as texts:
             async for text in texts:
-                *lines, pending = (pending + text).split("\n")
-                for line in lines:
-                    yield line.removesuffix("\r")
-        if pending:
-            yield pending.removesuffix("\r")
+                pending.append(text)
+                if "\n" in text:
+                    lines = "".join(pending).split("\n")
+                    pending = [lines.pop()]
+                    for line in lines:
+                        yield line.removesuffix("\r")
+                    lines_since_sleep += len(lines)
+                    if lines_since_sleep >= _YIELD_EVERY_LINES:
+                        lines_since_sleep = 0
+                        # A MiB of short lines is too many to give without letting other tasks run.
+                        await asyncio.sleep(0)
+        tail = "".join(pending)
+        if tail:
+            yield tail.removesuffix("\r")
 
     async def aclose(self):
         """Release the connection of a response whose body was not fully read."""
@@ -448,6 +472,10 @@ class AsyncClient(BaseClient):
         follow_redirects: Union[bool, UseClientDefault],
         timeout: Union[TimeoutType, UseClientDefault],
     ) -> Response:
+        if isinstance(auth, UseClientDefault):
+            auth = self.auth
+        elif auth is None:
+            auth = _NO_AUTH
         response = await self.process_request(
             method,
             url,
@@ -455,7 +483,7 @@ class AsyncClient(BaseClient):
             params=params,
             data=_build_body(content, data, files),
             json=json,
-            auth=self.auth if isinstance(auth, UseClientDefault) else auth,
+            auth=auth,
             follow=self.follow_redirects if isinstance(follow_redirects, UseClientDefault) else follow_redirects,
             timeouts=to_timeouts(self.timeout if isinstance(timeout, UseClientDefault) else timeout),
             verify=self._verify,

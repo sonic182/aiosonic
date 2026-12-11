@@ -37,7 +37,7 @@ class MultipartFile:
         else:
             self.file_path = None
             self._file_obj = file_path_or_obj
-            self.filename = filename or str(getattr(file_path_or_obj, "name", "file"))
+            self.filename = filename or basename(str(getattr(file_path_or_obj, "name", "file")))
         self.content_type = content_type
         self._size: Optional[int] = None
 

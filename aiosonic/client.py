@@ -22,7 +22,7 @@ from os.path import basename
 from secrets import token_hex
 from ssl import SSLContext
 from time import perf_counter, time
-from typing import AsyncIterator, Awaitable, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import AsyncIterator, Awaitable, Callable, Dict, FrozenSet, Iterator, List, Optional, Tuple, Union
 from urllib.parse import ParseResult, urlencode, urljoin
 
 from charset_normalizer import detect
@@ -60,6 +60,8 @@ _HTTP_RESPONSE_STATUS_LINE = re.compile(r"HTTP/(?P<version>\d(?:\.\d)?) (?P<code
 _CHARSET_RGX = re.compile(r"charset=(?P<charset>[\w-]*);?")
 _CHUNK_SIZE = 1024 * 4  # 4kilobytes
 _STREAM_CHUNK_SIZE = 1024 * 64
+_YIELD_EVERY = 1024 * 1024
+_YIELD_EVERY_LINES = 1024 * 64
 CRLF = "\r\n"
 dlogger = get_debug_logger()
 
@@ -177,9 +179,12 @@ class HttpResponse:
             dlogger.debug(meta_log + CRLF + "Headers:" + CRLF * 2 + headers_log + "---")  # noqa
 
     def _update_cookies(self, header_tuple):
-        """Update jar of cookies."""
+        """Update jar of cookies, ignoring a header that can not be parsed."""
         self.cookies = self.cookies or cookies.SimpleCookie()
-        self.cookies.load(header_tuple[1])
+        try:
+            self.cookies.load(header_tuple[1])
+        except cookies.CookieError:
+            dlogger.debug("ignoring malformed Set-Cookie header")
 
     def _set_connection(self, connection: Connection):
         """Set header to response."""
@@ -311,6 +316,7 @@ class HttpResponse:
                     yield chunk
                 self.chunks_readed = True
             finally:
+                chunk = None
                 if self._h2_sem_release:
                     self._h2_sem_release()
                     self._h2_sem_release = None
@@ -345,17 +351,32 @@ class HttpResponse:
                 connection.ensure_released(response_read=self.chunks_readed)
 
     async def iter_bytes(self) -> AsyncIterator[bytes]:
-        """Iterate over the body, decompressing gzip and deflate bodies as they arrive."""
+        """Iterate over the body, decompressing gzip and deflate bodies as they arrive.
+
+        The body is given in pieces of at most 64 KiB, and other tasks get to run at least once per MiB given,
+        whatever the size of what was received or of what it decompresses to.
+        """
+        size_since_sleep = 0
         if self.body or not self._has_pending_body():
-            if self.body:
-                yield self.body
+            for data in _split_chunk(self.body):
+                yield data
+                size_since_sleep += len(data)
+                if size_since_sleep >= _YIELD_EVERY:
+                    size_since_sleep = 0
+                    # Let other tasks run: iter_lines() never awaits, so a big body would block the event loop.
+                    await asyncio.sleep(0)
             return
         decompressor = get_decompressor(self.compressed, self.max_decompressed_size)
         async with aclosing(self.read_chunks()) as chunks:
             async for chunk in chunks:
-                data = decompressor.feed(chunk) if decompressor else chunk
-                if data:
+                pieces = decompressor.feed_pieces(chunk, _STREAM_CHUNK_SIZE) if decompressor else _split_chunk(chunk)
+                for data in pieces:
                     yield data
+                    size_since_sleep += len(data)
+                    if size_since_sleep >= _YIELD_EVERY:
+                        size_since_sleep = 0
+                        # One small chunk can decompress to many pieces: let other tasks run every MiB given.
+                        await asyncio.sleep(0)
         if decompressor:
             tail = decompressor.flush()
             if tail:
@@ -364,15 +385,26 @@ class HttpResponse:
     async def iter_lines(self) -> AsyncIterator[str]:
         """Iterate over the decoded body line by line, without the line terminators."""
         decoder = getincrementaldecoder(self._get_encoding())(errors="replace")
-        pending = ""
+        pending: List[str] = []
+        lines_since_sleep = 0
         async with aclosing(self.iter_bytes()) as chunks:
             async for data in chunks:
-                *lines, pending = (pending + decoder.decode(data)).split("\n")
-                for line in lines:
-                    yield line.removesuffix("\r")
-        pending += decoder.decode(b"", final=True)
-        if pending:
-            yield pending.removesuffix("\r")
+                text = decoder.decode(data)
+                pending.append(text)
+                if "\n" in text:
+                    lines = "".join(pending).split("\n")
+                    pending = [lines.pop()]
+                    for line in lines:
+                        yield line.removesuffix("\r")
+                    lines_since_sleep += len(lines)
+                    if lines_since_sleep >= _YIELD_EVERY_LINES:
+                        lines_since_sleep = 0
+                        # A MiB of short lines is too many to give without letting other tasks run.
+                        await asyncio.sleep(0)
+        pending.append(decoder.decode(b"", final=True))
+        tail = "".join(pending)
+        if tail:
+            yield tail.removesuffix("\r")
 
     def _discard_h2_queue(self):
         queue = self._h2_chunk_queue
@@ -410,6 +442,11 @@ class HttpResponse:
         self.request_meta = {"from_path": urlparsed.path or "/"}
         self._urlparsed = urlparsed
         self.method = method
+
+
+def _split_chunk(chunk: bytes) -> Iterator[bytes]:
+    """Split a chunk of a body in pieces of at most ``_STREAM_CHUNK_SIZE`` bytes."""
+    return (chunk[start : start + _STREAM_CHUNK_SIZE] for start in range(0, len(chunk), _STREAM_CHUNK_SIZE))
 
 
 def _get_hostname(hostname_arg, port):
@@ -660,6 +697,8 @@ class _RequestSpec:
         http2 (bool): Whether to try HTTP/2.
         max_decompressed_size (int): Maximum size of the decompressed body.
         stream (bool): Whether to give the response before reading its body.
+        auth_headers (FrozenSet[str]): Lowercase names of the headers the auth of the request added or changed,
+            which ``_handle_redirect`` drops together with the other credentials.
     """
 
     url: ParseResult
@@ -676,6 +715,7 @@ class _RequestSpec:
     http2: bool
     max_decompressed_size: int
     stream: bool
+    auth_headers: FrozenSet[str] = frozenset()
 
 
 async def _build_body(
@@ -683,11 +723,17 @@ async def _build_body(
 ) -> Tuple[ParsedBodyType, Optional[str], bool]:
     """Encode the data of a request, adding its content headers.
 
+    A ``Content-Length`` or ``Transfer-Encoding`` header given by the caller is removed first, so the ones sent
+    always describe the body that is written. A ``Content-Length`` given for a request without a body is sent
+    as ``0``, and not at all for GET.
+
     Returns:
         Tuple[ParsedBodyType, Optional[str], bool]: The body, the multipart boundary if any, and whether an
         iterator body is sent with chunked transfer encoding.
     """
-    if method == "GET":
+    declared_length = headers.pop("Content-Length", None)
+    headers.pop("Transfer-Encoding", None)
+    if method.upper() == "GET":
         return b"", None, True
     if isinstance(data, MultipartForm):
         body, size = await data.get_body_size()
@@ -700,6 +746,8 @@ async def _build_body(
         return await _send_multipart(data, boundary, headers), boundary, False
     if data:
         return http_parser.setup_body_request(data, headers), None, True
+    if declared_length is not None:
+        http_parser.add_header(headers, "Content-Length", "0")
     return b"", None, True
 
 
@@ -1137,8 +1185,10 @@ class HTTPClient:
 
         Params:
             * **url**: url of request
-            * **method**: Http method of request
-            * **headers**: headers to add in request
+            * **method**: Http method of request. ``ValueError`` is raised when it is not an http token,
+              like one with spaces or line breaks.
+            * **headers**: headers to add in request. ``Content-Length`` and ``Transfer-Encoding`` are
+              set from the body that is sent, replacing any given here.
             * **params**: query params to add in request if not manually added
             * **data**: Data to be sent, this param is ignored for get
             * **json**: If provided, encodes json and appends header.
@@ -1162,6 +1212,7 @@ class HTTPClient:
         connection (3 attempts at most) if its method is idempotent and its body is not an iterator. Otherwise
         :class:`aiosonic.exceptions.ConnectionDisconnected` is raised.
         """
+        http_parser.validate_method(method)
         follow = follow if follow is not None else self.follow
         headers = HttpHeaders(headers)
 
@@ -1177,8 +1228,13 @@ class HTTPClient:
             self._add_cookies_to_request(str(urlparsed.hostname), headers, https=urlparsed.scheme == "https")
 
         resolved_auth = resolve_auth(auth, urlparsed, self.auths)
+        auth_headers: FrozenSet[str] = frozenset()
         if resolved_auth:
+            given = dict(headers.lower_items())
             resolved_auth.apply(headers, method, urlparsed.geturl())
+            auth_headers = frozenset(
+                name for name, value in headers.lower_items() if name not in given or given[name] != value
+            )
 
         body, boundary, transfer_chunked = await _build_body(method, data, multipart, headers)
 
@@ -1201,6 +1257,7 @@ class HTTPClient:
             http2=http2 or self.http2,
             max_decompressed_size=max_decompressed_size,
             stream=stream,
+            auth_headers=auth_headers,
         )
         history: List[HttpResponse] = []
         while True:
@@ -1210,19 +1267,22 @@ class HTTPClient:
             except ConnectionDisconnected as exc:
                 first_drop = exc
             if first_drop is not None:
-                response = await _retry_after_disconnect(
-                    partial(self._send_once, spec), spec.method, spec.body, first_drop
-                )
+                try:
+                    response = await _retry_after_disconnect(
+                        partial(self._send_once, spec), spec.method, spec.body, first_drop
+                    )
+                    first_drop.__traceback__ = None
+                finally:
+                    first_drop = None
             response.history = history
 
             try:
                 await self._run_hooks("response", response)
+                if self.handle_cookies:
+                    self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
             except BaseException:
                 await response.aclose()
                 raise
-
-            if self.handle_cookies:
-                self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
 
             if not (follow and response.status_code in {301, 302, 303, 307, 308}):
                 return response
@@ -1237,6 +1297,7 @@ class HTTPClient:
                 method=spec.method,
                 body=spec.body,
                 transfer_chunked=spec.transfer_chunked,
+                auth_headers=spec.auth_headers,
             )
             spec = replace(spec, url=urlparsed, method=method, body=body, transfer_chunked=transfer_chunked)
 
@@ -1301,6 +1362,7 @@ class HTTPClient:
         method: str,
         body: ParsedBodyType,
         transfer_chunked: bool,
+        auth_headers: FrozenSet[str] = frozenset(),
     ):
         # 1) budget
         max_redirects -= 1
@@ -1330,7 +1392,9 @@ class HTTPClient:
         status = response.status_code
         original_method = method.upper()
 
-        switch_to_get = status == 303 or (status in {301, 302} and original_method == "POST")
+        switch_to_get = (status == 303 and original_method != "HEAD") or (
+            status in {301, 302} and original_method == "POST"
+        )
 
         if switch_to_get:
             method = "GET"
@@ -1352,8 +1416,9 @@ class HTTPClient:
             if current_urlparsed.netloc != new_urlparsed.netloc or (
                 current_urlparsed.scheme == "https" and new_urlparsed.scheme != "https"
             ):
+                credentials = {"authorization", "cookie", "proxy-authorization", *auth_headers}
                 for h in list(headers.keys()):
-                    if h.lower() in ("authorization", "cookie", "proxy-authorization"):
+                    if h.lower() in credentials:
                         del headers[h]
         except Exception:
             pass
@@ -1435,17 +1500,24 @@ async def _retry_after_disconnect(
 
     The first attempt runs outside, so a request that does not drop pays for no retry layer. At most
     ``_MAX_ATTEMPTS`` attempts are made in all.
+
+    The drop is unbound on the way out, here and in the caller. Its traceback refers to the frames it went through,
+    so a frame that kept it would form a reference cycle with it, and the response and the request would stay alive
+    until the next garbage collection.
     """
-    for _ in range(_MAX_ATTEMPTS - 1):
+    try:
+        for _ in range(_MAX_ATTEMPTS - 1):
+            if not _can_retry(exc, method, body):
+                raise exc
+            try:
+                return await send()
+            except ConnectionDisconnected as next_exc:
+                exc = next_exc
         if not _can_retry(exc, method, body):
             raise exc
-        try:
-            return await send()
-        except ConnectionDisconnected as next_exc:
-            exc = next_exc
-    if not _can_retry(exc, method, body):
-        raise exc
-    raise ConnectionDisconnected(f"retried {_MAX_ATTEMPTS} times unsuccessfully", reused_connection=True) from exc
+        raise ConnectionDisconnected(f"retried {_MAX_ATTEMPTS} times unsuccessfully", reused_connection=True) from exc
+    finally:
+        del exc
 
 
 def _is_replayable(body: Optional[ParsedBodyType]) -> bool:
@@ -1473,7 +1545,7 @@ def _cookie_expired(morsel: cookies.Morsel) -> bool:
     if expires:
         try:
             return parsedate_to_datetime(expires).timestamp() <= time()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
     return False
 

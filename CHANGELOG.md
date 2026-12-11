@@ -6,6 +6,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+- Headers that an `Auth` subclass adds or changes under a name other than `Authorization` (`X-Api-Key`, a signature header...) are no longer sent to another host, nor from https to http, when following a redirect. Before, only `Authorization`, `Cookie` and `Proxy-Authorization` were dropped, so such credentials reached the redirect target with `auths`, `auth=` and `AsyncClient(auth=...)`. Headers given in `headers=` are still sent, unless the auth changed them.
+- The `method` of a request is validated as an http token before anything is sent, and `ValueError` is raised otherwise. Before, `HTTPClient.request()` and `stream()`, `AsyncClient.request()` and `stream()` and `SSEClient.connect()` wrote it to the HTTP/1.1 request line as given, so a method with spaces and CR LF could replace the request target while keeping the application's headers, or add whole requests to a pooled connection. Added `http_parser.validate_method()`.
+- A `Content-Length` or `Transfer-Encoding` header passed to a request is no longer sent when it contradicts the body aiosonic writes: both are removed and set again from the body. Before, a GET or a request without data kept the header and sent no body, and sized and iterator bodies could go out with both headers, which could desynchronise a pooled HTTP/1.1 connection (request smuggling) when an application relays headers from an untrusted client.
+- A url whose host has a control character or whitespace is refused with `ValueError` before any connection is made, for requests, redirect targets and WebSocket urls. Before, with `trust_env=True` a redirect to a host like `10.0.0.1<NUL>.localhost` matched a `NO_PROXY` entry (`localhost`) while the resolver cut the name at the NUL, so the client connected directly around the proxy.
+
+### Fixed
+- `HttpResponse.iter_bytes()` gives the body in pieces of at most 64 KiB and lets other tasks run at least once per MiB, and `iter_lines()` and `aiter_lines()` once per 65536 lines. Before, a piece was everything one read decompressed to (up to `max_decompressed_size`), so `iter_lines()`, and `aiter_text()`/`aiter_lines()` of the httpx-compatible `Response`, could use over 1 GiB of memory and block the event loop for seconds on 100 kB of gzip.
+- `iter_lines()` and `aiter_lines()` no longer copy the unfinished line again with each piece of the body, which took quadratic time for a very long line.
+- A `HEAD` request redirected with a `303` is followed with a `HEAD`, not a `GET`, so `head()` with `follow=True` no longer reads the whole body of the target.
+- `auth=None` on an `AsyncClient` request sends no credentials, as documented. Before, the credentials of the url and of the `auths` of a shared `http_client` were still sent.
+- `MultipartFile` built from a file object without a `filename` sends the basename of its name, not the whole local path.
+- A `Set-Cookie` `expires` date too large to convert no longer raises `OverflowError`, and response cookies are saved inside the block that releases the response on failure, so such an error can not keep a connection out of the pool.
+- `Set-Cookie` headers of HTTP/2 responses are parsed and kept as over HTTP/1.1. Before, they were dropped while stored cookies were still sent, so a cookie set over plain http could take the name of a `Secure` cookie of the https origin. An unparseable `Set-Cookie` is ignored instead of failing the request.
+- A `bytearray`, `memoryview` or other buffer request body is copied when the request is built, so reusing the buffer after the request returns no longer changes what is still being sent, and its `Content-Length` counts bytes.
+- A response that needed a retry after a dropped keep-alive connection is freed as soon as it is dropped, instead of at the next garbage collection.
+
+### Changed
+- A `Content-Length` given for a request without a body is sent as `0`, and not at all for GET. A `Transfer-Encoding` given by the caller is not sent: iterator bodies are sent chunked, as before, and every other body with its `Content-Length`.
+
 ## [1.4.2] 2026-12-09
 
 ### Fixed

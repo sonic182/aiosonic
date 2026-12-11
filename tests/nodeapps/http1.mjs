@@ -4,6 +4,7 @@ import zlib from 'zlib';
 import { randomBytes } from 'crypto';
 
 const randomPayload = randomBytes(300000);
+const longLines = 'a'.repeat(65535) + '\r\n' + 'b'.repeat(200000) + '\n' + 'c';
 
 let keepalive_calls = 0;  // Global counter for /keepalive calls
 
@@ -90,6 +91,16 @@ const handlers = {
 
   'GET /lines': (req, res) => {
     sendResponse(res, 200, 'text/plain; charset=utf-8', 'one\r\ntwo\nthree');
+  },
+
+  'GET /long_lines_gzip': (req, res) => {
+    const compressed = zlib.gzipSync(longLines);
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Content-Encoding': 'gzip',
+      'Content-Length': compressed.length
+    });
+    res.end(compressed);
   },
 
   'GET /random': (req, res) => {

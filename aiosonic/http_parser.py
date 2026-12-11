@@ -18,6 +18,7 @@ _LRU_CACHE_SIZE = 512
 
 _TOKEN_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 _BAD_VALUE_RE = re.compile(r"[\x00-\x08\x0a-\x1f\x7f]")
+_BAD_HOST_RE = re.compile(r"[\x00-\x1f\x7f\s]")
 
 
 def validate_header(key: str, value: str) -> None:
@@ -28,14 +29,26 @@ def validate_header(key: str, value: str) -> None:
         raise ValueError(f"invalid header value for {key!r}: contains a disallowed control character")
 
 
+def validate_method(method: str) -> None:
+    """Reject http methods that are not a token, as they could alter the request line or split the request."""
+    if not _TOKEN_RE.fullmatch(method):
+        raise ValueError(f"invalid http method: {method!r}")
+
+
 # Functions with cache
 @lru_cache(maxsize=_LRU_CACHE_SIZE)
 def get_url_parsed(url: str) -> ParseResult:
     """Get url parsed.
 
     With lru_cache for the sake of speed.
+
+    Raises:
+        ValueError: When the host of the url has a control character or whitespace.
     """
-    return urlparse(url)
+    urlparsed = urlparse(url)
+    if urlparsed.hostname and _BAD_HOST_RE.search(urlparsed.hostname):
+        raise ValueError(f"invalid url host {urlparsed.hostname!r}: contains a control character or whitespace")
+    return urlparsed
 
 
 def parse_headers_iterator(connection: Connection) -> AsyncIterator[bytes]:
@@ -86,7 +99,11 @@ def add_headers(headers: HeadersType, headers_to_add: HeadersType):
 
 
 def setup_body_request(data: DataType, headers: HeadersType) -> ParsedBodyType:
-    """Get body to be sent."""
+    """Get body to be sent.
+
+    A bytes-like body that is not ``bytes`` (``bytearray``, ``memoryview``) is copied, because the transport may
+    keep a view of the data until it is sent, after the caller has reused the buffer.
+    """
 
     if isinstance(data, (AsyncIterator, Iterator)):
         add_header(headers, "Transfer-Encoding", "chunked")
@@ -106,5 +123,7 @@ def setup_body_request(data: DataType, headers: HeadersType) -> ParsedBodyType:
             add_header(headers, "Content-Type", content_type)
 
         body = body.encode() if isinstance(body, str) else body
+        if not isinstance(body, bytes):
+            body = memoryview(body).tobytes()
         add_header(headers, "Content-Length", str(len(body)))
         return body
