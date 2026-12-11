@@ -1,11 +1,13 @@
 import base64
 from contextlib import AsyncExitStack
 from datetime import timedelta
+from json import loads
 
 import pytest
 
+from aiosonic import HTTPClient
 from aiosonic.exceptions import ConnectionPoolAcquireTimeout, HTTPStatusError, ResponseNotRead, StreamConsumed
-from aiosonic.httpx_client import AsyncClient, Request, Response
+from aiosonic.httpx_client import AsyncClient, Request, Response, _build_body
 
 
 @pytest.mark.asyncio
@@ -32,6 +34,26 @@ async def test_defaults_merge_and_sync_body(http_serv):
         response = await client.get("/headers", auth=None)
         assert "authorization" not in response.json()
     assert client.is_closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_auth_none_sends_no_credentials(http_serv):
+    """auth=None also turns off the url credentials and the auths of a shared HTTPClient."""
+    basic = "Basic " + base64.b64encode(b"user:pass").decode()
+    with_userinfo = http_serv.replace("http://", "http://user:pass@")
+    async with HTTPClient(auths={"127.0.0.1": ("user", "pass")}) as shared:
+        async with AsyncClient(base_url=http_serv, http_client=shared) as client:
+            assert (await client.get("/headers")).json()["authorization"] == basic
+            assert "authorization" not in (await client.get("/headers", auth=None)).json()
+            response = await client.get("/headers", headers={"Authorization": "Bearer mine"}, auth=None)
+            assert response.json()["authorization"] == "Bearer mine"
+            async with client.stream("GET", "/headers", auth=None) as response:
+                assert "authorization" not in loads(await response.aread())
+
+    async with AsyncClient(base_url=with_userinfo) as client:
+        assert (await client.get("/headers")).json()["authorization"] == basic
+        assert "authorization" not in (await client.get("/headers", auth=None)).json()
 
 
 @pytest.mark.asyncio
@@ -70,6 +92,13 @@ async def test_request_bodies(http_serv):
             files={"foo": ("foo.txt", b"file content", "text/plain")},
         )
         assert response.text == "file content-value1"
+
+
+@pytest.mark.asyncio
+async def test_files_file_object_sends_basename():
+    form = _build_body(None, None, {"foo": open("tests/files/bar.txt", "rb")})
+    body, _ = await form.get_body_size()
+    assert b'name="foo"; filename="bar.txt"\r\n' in body
 
 
 @pytest.mark.asyncio

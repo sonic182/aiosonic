@@ -1,6 +1,8 @@
 """Exercise request serialization through the public client and a raw HTTP peer."""
 
 import asyncio
+import gc
+import weakref
 from typing import Optional, Union
 
 import pytest
@@ -279,6 +281,40 @@ async def test_method_that_is_not_a_token_is_refused(entry: str) -> None:
 
 
 @pytest.mark.asyncio
+async def test_head_see_other_redirect_is_sent_as_head() -> None:
+    """Follow a 303 after a HEAD with a HEAD, so that the body of the target is not read."""
+    requests = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            requests.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 303 See Other\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+            second = await reader.readuntil(b"\r\n\r\n")
+            requests.append(second)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\n")
+            if not second.startswith(b"HEAD "):
+                writer.write(b"body")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/resource"
+        async with HTTPClient() as client:
+            response = await client.head(url, follow=True)
+            assert await response.content() == b""
+            assert response.headers["content-length"] == "4"
+            assert [r.status_code for r in response.history] == [303]
+
+    first, second = requests
+    assert first.startswith(b"HEAD /resource HTTP/1.1\r\n")
+    assert second.startswith(b"HEAD /next HTTP/1.1\r\n")
+
+
+@pytest.mark.asyncio
 async def test_secure_cookies_stay_on_https(ssl_context) -> None:
     """Send a Secure cookie only over https, also after an https to http redirect, and let http not replace it."""
     seen = []
@@ -403,3 +439,70 @@ async def test_caller_framing_headers_follow_the_body_sent(
     lines = head.lower().split(b"\r\n")
     assert [line for line in lines if line.startswith((b"content-length", b"transfer-encoding"))] == framing
     assert sent == body
+
+
+@pytest.mark.asyncio
+async def test_retried_response_is_freed_when_dropped() -> None:
+    """Free a response that needed a retry as soon as it is dropped, without waiting for a garbage collection."""
+    connections = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        connections.append(writer)
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            if len(connections) == 1:
+                await reader.readuntil(b"\r\n\r\n")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with HTTPClient() as client:
+            assert await (await client.get(url)).text() == "ok"
+            gc.disable()
+            try:
+                response = await client.get(url)
+                assert await response.text() == "ok"
+                alive = weakref.ref(response)
+                del response
+                assert alive() is None
+            finally:
+                gc.enable()
+
+    assert len(connections) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_body_buffer_reused_after_early_response_is_not_sent() -> None:
+    """Send the body as it was when the request was made, also the part a server reads after it answered."""
+    size = 16 * 1024 * 1024
+    body = bytearray(b"a" * size)
+    reused = asyncio.Event()
+    received = asyncio.get_running_loop().create_future()
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            await reused.wait()
+            received.set_result(await reader.readexactly(size))
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with HTTPClient() as client:
+            response = await client.put(url, data=body)
+            assert await response.content() == b"ok"
+            body[:] = b"b" * size
+            reused.set()
+            sent = await asyncio.wait_for(received, 20)
+
+    assert sent.count(b"b") == 0

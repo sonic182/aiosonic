@@ -1133,6 +1133,14 @@ def _follow_redirect(client, headers, current_url: str, location: str):
     )
 
 
+def test_malformed_set_cookie_is_ignored():
+    """A Set-Cookie header that can not be parsed is skipped, and the other cookies of the response are kept."""
+    response = _response_setting_cookie("bad/name=1")
+    assert not response.cookies
+    response._update_cookies(("Set-Cookie", "sid=abc; Path=/"))
+    assert {name: morsel.value for name, morsel in response.cookies.items()} == {"sid": "abc"}
+
+
 def test_cookie_jar_merges_responses_and_sends_all_cookies():
     """Cookies of different responses are kept together and sent in one Cookie header without attributes."""
     client = aiosonic.HTTPClient(handle_cookies=True)
@@ -1148,6 +1156,60 @@ def test_cookie_jar_merges_responses_and_sends_all_cookies():
     headers = HttpHeaders()
     client._add_cookies_to_request("example.com", headers)
     assert headers["Cookie"] == "b=2"
+
+
+def test_cookie_with_unreadable_expires_is_kept():
+    """An expires date that can not be converted, like a year that overflows, does not fail the request."""
+    client = aiosonic.HTTPClient(handle_cookies=True)
+    for expires in (
+        "Wed, 21 Oct 99999999999999999999 07:28:00 GMT",
+        "Wed, 21 Oct 2099 99999999999999999999:28:00 GMT",
+        "not a date",
+    ):
+        client._save_new_cookies("example.com", _response_setting_cookie(f'a=1; expires="{expires}"'))
+        assert client.cookies_map.pop("example.com")["a"].value == "1"
+
+
+async def _serve_chunked_with_cookie(set_cookie: str):
+    async def receive(reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: " + set_cookie.encode() + b"\r\n"
+            b"Transfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n"
+        )
+        await writer.drain()
+        writer.close()
+
+    return await asyncio.start_server(receive, "127.0.0.1", 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_chunked_response_with_overflowing_cookie_expires():
+    """A chunked response setting a cookie with an overflowing expires date is returned and can be read."""
+    server = await _serve_chunked_with_cookie('a=1; expires="Wed, 21 Oct 99999999999999999999 07:28:00 GMT"')
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with aiosonic.HTTPClient(handle_cookies=True) as client:
+            res = await client.get(url)
+            assert await res.content() == b"ok"
+            assert client.cookies_map["127.0.0.1"]["a"].value == "1"
+            assert client.connector.pools[":default"].is_all_free()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_error_saving_cookies_releases_the_response(mocker):
+    """A chunked response whose cookies can not be saved gives its connection back to the pool."""
+    mocker.patch("aiosonic.client._cookie_expired", side_effect=OverflowError)
+    server = await _serve_chunked_with_cookie("a=1")
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with aiosonic.HTTPClient(handle_cookies=True) as client:
+            with pytest.raises(OverflowError) as excinfo:
+                await client.get(url)
+            assert excinfo.value.__traceback__ is not None
+            assert client.connector.pools[":default"].is_all_free()
 
 
 def test_redirect_same_host_keeps_cookies_given_by_the_user():

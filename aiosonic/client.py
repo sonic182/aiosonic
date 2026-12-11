@@ -177,9 +177,12 @@ class HttpResponse:
             dlogger.debug(meta_log + CRLF + "Headers:" + CRLF * 2 + headers_log + "---")  # noqa
 
     def _update_cookies(self, header_tuple):
-        """Update jar of cookies."""
+        """Update jar of cookies, ignoring a header that can not be parsed."""
         self.cookies = self.cookies or cookies.SimpleCookie()
-        self.cookies.load(header_tuple[1])
+        try:
+            self.cookies.load(header_tuple[1])
+        except cookies.CookieError:
+            dlogger.debug("ignoring malformed Set-Cookie header")
 
     def _set_connection(self, connection: Connection):
         """Set header to response."""
@@ -311,6 +314,7 @@ class HttpResponse:
                     yield chunk
                 self.chunks_readed = True
             finally:
+                chunk = None
                 if self._h2_sem_release:
                     self._h2_sem_release()
                     self._h2_sem_release = None
@@ -1250,19 +1254,21 @@ class HTTPClient:
             except ConnectionDisconnected as exc:
                 first_drop = exc
             if first_drop is not None:
-                response = await _retry_after_disconnect(
-                    partial(self._send_once, spec), spec.method, spec.body, first_drop
-                )
+                try:
+                    response = await _retry_after_disconnect(
+                        partial(self._send_once, spec), spec.method, spec.body, first_drop
+                    )
+                finally:
+                    first_drop = None
             response.history = history
 
             try:
                 await self._run_hooks("response", response)
+                if self.handle_cookies:
+                    self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
             except BaseException:
                 await response.aclose()
                 raise
-
-            if self.handle_cookies:
-                self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
 
             if not (follow and response.status_code in {301, 302, 303, 307, 308}):
                 return response
@@ -1372,7 +1378,9 @@ class HTTPClient:
         status = response.status_code
         original_method = method.upper()
 
-        switch_to_get = status == 303 or (status in {301, 302} and original_method == "POST")
+        switch_to_get = (status == 303 and original_method != "HEAD") or (
+            status in {301, 302} and original_method == "POST"
+        )
 
         if switch_to_get:
             method = "GET"
@@ -1478,17 +1486,24 @@ async def _retry_after_disconnect(
 
     The first attempt runs outside, so a request that does not drop pays for no retry layer. At most
     ``_MAX_ATTEMPTS`` attempts are made in all.
+
+    The drop is unbound on the way out, here and in the caller. Its traceback refers to the frames it went through,
+    so a frame that kept it would form a reference cycle with it, and the response and the request would stay alive
+    until the next garbage collection.
     """
-    for _ in range(_MAX_ATTEMPTS - 1):
+    try:
+        for _ in range(_MAX_ATTEMPTS - 1):
+            if not _can_retry(exc, method, body):
+                raise exc
+            try:
+                return await send()
+            except ConnectionDisconnected as next_exc:
+                exc = next_exc
         if not _can_retry(exc, method, body):
             raise exc
-        try:
-            return await send()
-        except ConnectionDisconnected as next_exc:
-            exc = next_exc
-    if not _can_retry(exc, method, body):
-        raise exc
-    raise ConnectionDisconnected(f"retried {_MAX_ATTEMPTS} times unsuccessfully", reused_connection=True) from exc
+        raise ConnectionDisconnected(f"retried {_MAX_ATTEMPTS} times unsuccessfully", reused_connection=True) from exc
+    finally:
+        del exc
 
 
 def _is_replayable(body: Optional[ParsedBodyType]) -> bool:
@@ -1516,7 +1531,7 @@ def _cookie_expired(morsel: cookies.Morsel) -> bool:
     if expires:
         try:
             return parsedate_to_datetime(expires).timestamp() <= time()
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return False
     return False
 

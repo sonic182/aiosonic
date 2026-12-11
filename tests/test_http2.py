@@ -1,6 +1,8 @@
 import asyncio
+import gc
 import ssl
 import sys
+import weakref
 
 import h2.events
 import h2.settings
@@ -746,6 +748,25 @@ async def test_h2_closing_client_fails_pending_stream_instead_of_hanging(http2_s
 
 
 @pytest.mark.asyncio
+async def test_h2_failed_body_read_frees_response():
+    """A response whose HTTP/2 body read failed is freed when dropped, without waiting for a garbage collection."""
+    queue: asyncio.Queue = asyncio.Queue()
+    queue.put_nowait(b"partial")
+    queue.put_nowait(ConnectionDisconnected())
+    response = aiosonic.HttpResponse()
+    response._set_h2_queue(queue, None, None)
+    gc.disable()
+    try:
+        with pytest.raises(ConnectionDisconnected):
+            await response.content()
+        alive = weakref.ref(response)
+        del response
+        assert alive() is None
+    finally:
+        gc.enable()
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_h2_stream_reset_leaves_client_usable(http2_serv):
     """A reset stream is retried once on a new connection, and later requests still work."""
@@ -756,6 +777,22 @@ async def test_h2_stream_reset_leaves_client_usable(http2_serv):
         assert exc_info.value.reused_connection is False
         res = await asyncio.wait_for(client.get(http2_serv, verify=False), 5)
         assert await res.text() == "Hello World"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_response_cookies_are_kept(http2_serv):
+    """Cookies set by an HTTP/2 response are parsed, kept by the client and sent back; a malformed one is skipped."""
+    url = f"{http2_serv}/cookies"
+    async with aiosonic.HTTPClient(http2=True, handle_cookies=True) as client:
+        res = await client.get(url, verify=False)
+        assert res.http_version == "2"
+        assert await res.text() == "no cookies"
+        assert {name: morsel.value for name, morsel in res.cookies.items()} == {"sid": "h2-session"}
+        assert client.cookies_map["127.0.0.1"]["sid"]["secure"]
+
+        res = await asyncio.wait_for(client.get(url, verify=False), 5)
+        assert await res.text() == "sid=h2-session"
 
 
 @pytest.mark.asyncio

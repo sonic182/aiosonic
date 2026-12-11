@@ -1,5 +1,6 @@
 import gzip
 import zlib
+from array import array
 from urllib.parse import urlparse
 
 import pytest
@@ -14,7 +15,7 @@ from aiosonic.compression import (
     decompress_bounded,
 )
 from aiosonic.exceptions import DecompressionError, HttpParsingError, MissingWriterException
-from aiosonic.http_parser import add_header, add_headers, validate_method
+from aiosonic.http_parser import add_header, add_headers, get_url_parsed, setup_body_request, validate_method
 
 
 def test_headers_retrival():
@@ -70,6 +71,19 @@ def test_add_header_replace():
     headers = [("User-Agent", "aiosonic")]
     add_headers(headers, [("user-agent", "wathever")])
     assert headers == [("user-agent", "wathever")]
+
+
+@pytest.mark.parametrize("buffer", [bytearray(b"data"), memoryview(b"data"), array("B", b"data")])
+def test_setup_body_request_copies_mutable_buffers(buffer):
+    """Test the body to send is bytes, never the caller's buffer, which may change before it is sent."""
+    headers = HttpHeaders()
+    immutable = b"data"
+
+    body = setup_body_request(buffer, headers)
+
+    assert type(body) is bytes and body == immutable
+    assert headers == {"Content-Type": "text/plain", "Content-Length": "4"}
+    assert setup_body_request(immutable, HttpHeaders()) is immutable
 
 
 def test_add_header_rejects_crlf_in_value():
@@ -205,6 +219,15 @@ def test_hostname_parse():
     hostname = "gnosisespaña.es"
     port = 443
     assert aiosonic.client._get_hostname(hostname, port) == "xn--gnosisespaa-beb.es"
+
+
+@pytest.mark.parametrize("char", ["\x00", "\x1f", " ", "\x7f", "\xa0", "\u3000"])
+def test_get_url_parsed_rejects_invalid_host(char):
+    """A host with a control character or whitespace is refused, the rest of the url may have them."""
+    with pytest.raises(ValueError, match="invalid url host"):
+        get_url_parsed(f"http://127.0.0.1{char}.localhost:8080/")
+    assert get_url_parsed(f"http://user@bücher.example:8080/a{char}b?c={char}").hostname == "bücher.example"
+    assert get_url_parsed("http://[::1]:8080/").hostname == "::1"
 
 
 def test_handle_redirect_strips_credentials_on_cross_host():

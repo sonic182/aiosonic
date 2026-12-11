@@ -90,6 +90,8 @@ def _build_response(res: dict, queue, sem_release, flow_cb) -> aiosonic.HttpResp
             response.response_initial = {"version": "2", "code": v}
         else:
             response._set_header(k, v)
+            if k == "set-cookie":
+                response._update_cookies((k, v))
 
     response._set_h2_queue(queue, sem_release, flow_cb)
     return response

@@ -22,6 +22,12 @@ function onRequest(req, res) {
       req.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
     break;
 
+    case '/cookies':
+      res.setHeader('set-cookie', ['sid=h2-session; Secure; Path=/', 'bad/name=1']);
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end(req.headers.cookie || 'no cookies');
+    break;
+
     case '/posted':
       let data = ''
       req.on('data', (chunk) => {

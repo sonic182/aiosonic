@@ -120,7 +120,7 @@ Requests
   ``(filename, file)`` or ``(filename, file, content_type)`` tuple.
 - ``json``: object sent encoded as json.
 - ``auth``, ``follow_redirects`` and ``timeout`` to override the client ones for this request.
-  ``auth=None`` sends no credentials.
+  ``auth=None`` sends no credentials, not even the ones of the url or of the ``auths`` of ``http_client``.
 
 .. code-block:: python
 

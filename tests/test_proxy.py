@@ -1,5 +1,6 @@
 """Test proxy requests."""
 
+import asyncio
 import socket
 import sys
 from base64 import b64encode
@@ -191,6 +192,43 @@ def test_proxy_from_environment(monkeypatch):
     monkeypatch.setenv("all_proxy", "socks5://proxy.example:1080")
     with pytest.raises(ValueError, match="socks5"):
         proxy_from_environment(urlparse("http://a.example/"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("char", ["\x00", " "])
+async def test_trust_env_no_proxy_redirect_to_invalid_host(monkeypatch, char):
+    """A redirect to a host with a control character or whitespace is refused, NO_PROXY does not send it direct."""
+    _clear_proxy_env(monkeypatch)
+    accepted = []
+
+    async def proxy_handler(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        accepted.append(writer.get_extra_info("peername"))
+        try:
+            while (await reader.readuntil(b"\r\n\r\n")).startswith(b"GET http://origin.example/start "):
+                location = f"http://127.0.0.1{char}.localhost:{port}/landing"
+                writer.write(f"HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\n\r\n".encode())
+                await writer.drain()
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(proxy_handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("http_proxy", f"http://127.0.0.1:{port}")
+    monkeypatch.setenv("no_proxy", "localhost")
+    try:
+        async with HTTPClient(trust_env=True) as client:
+            with pytest.raises(ValueError, match="invalid url host"):
+                await client.get("http://origin.example/start", follow=True)
+        async with HTTPClient(trust_env=True) as client:
+            assert await (await client.get("http://origin.example/barrier")).text() == "ok"
+    finally:
+        server.close()
+    assert len(accepted) == 2
 
 
 @pytest.mark.asyncio

@@ -21,7 +21,7 @@ from json import loads
 from ssl import SSLContext
 from typing import Any, AsyncIterator, Callable, Dict, Iterable, List, Optional, Tuple, Union
 
-from aiosonic.auth import AuthType
+from aiosonic.auth import Auth, AuthType
 from aiosonic.base_client import BaseClient
 from aiosonic.client import HeadersType, HttpHeaders, HTTPClient, HttpResponse
 from aiosonic.connectors import TCPConnector
@@ -52,6 +52,20 @@ class UseClientDefault:
 
 
 USE_CLIENT_DEFAULT = UseClientDefault()
+
+
+class _NoAuth(Auth):
+    """Auth of the requests made with ``auth=None``.
+
+    It adds nothing, and being an auth given to the request it keeps :class:`aiosonic.HTTPClient` from falling
+    back to the credentials of the url or of its ``auths``, which is what it does with None.
+    """
+
+    def apply(self, headers: HeadersType, method: str, url: str) -> None:
+        pass
+
+
+_NO_AUTH = _NoAuth()
 
 
 def to_timeouts(timeout: TimeoutType) -> Timeouts:
@@ -451,6 +465,10 @@ class AsyncClient(BaseClient):
         follow_redirects: Union[bool, UseClientDefault],
         timeout: Union[TimeoutType, UseClientDefault],
     ) -> Response:
+        if isinstance(auth, UseClientDefault):
+            auth = self.auth
+        elif auth is None:
+            auth = _NO_AUTH
         response = await self.process_request(
             method,
             url,
@@ -458,7 +476,7 @@ class AsyncClient(BaseClient):
             params=params,
             data=_build_body(content, data, files),
             json=json,
-            auth=self.auth if isinstance(auth, UseClientDefault) else auth,
+            auth=auth,
             follow=self.follow_redirects if isinstance(follow_redirects, UseClientDefault) else follow_redirects,
             timeouts=to_timeouts(self.timeout if isinstance(timeout, UseClientDefault) else timeout),
             verify=self._verify,

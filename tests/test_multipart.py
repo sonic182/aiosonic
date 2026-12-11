@@ -190,6 +190,25 @@ async def test_multipartfile_lazy_file_opening():
 
 
 @pytest.mark.asyncio
+async def test_multipartfile_default_filename_is_basename():
+    """Test that MultipartFile sends the basename of a file object's name, not the path it was opened by."""
+    with open("tests/files/bar.txt", "rb") as file_obj:
+        assert MultipartFile(file_obj).filename == "bar.txt"
+    assert MultipartFile(BytesIO(b"ABC")).filename == "file"
+
+    form = MultipartForm()
+    form.add_field("foo", MultipartFile(open("tests/files/bar.txt", "rb")))
+    body, _ = await form.get_body_size()
+    assert b'name="foo"; filename="bar.txt"\r\n' in body
+
+    headers = {}
+    data = {"foo": MultipartFile(open("tests/files/bar.txt", "rb"))}
+    body = b"".join([chunk async for chunk in await _send_multipart(data, "test-boundary", headers)])
+    assert b'name="foo"; filename="bar.txt"\r\n' in body
+    assert headers["Content-Length"] == str(len(body))
+
+
+@pytest.mark.asyncio
 async def test_multipartform_doesnt_open_files_during_construction():
     """Test that MultipartForm doesn't open files during construction, only during sending."""
     # Create MultipartFile with file path
