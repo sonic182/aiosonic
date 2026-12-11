@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import platform
 import ssl
 import sys
 import weakref
@@ -748,6 +749,7 @@ async def test_h2_closing_client_fails_pending_stream_instead_of_hanging(http2_s
 
 
 @pytest.mark.asyncio
+@pytest.mark.skipif(platform.python_implementation() != "CPython", reason="needs reference counting")
 async def test_h2_failed_body_read_frees_response():
     """A response whose HTTP/2 body read failed is freed when dropped, without waiting for a garbage collection."""
     queue: asyncio.Queue = asyncio.Queue()
