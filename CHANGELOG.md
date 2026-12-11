@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0] 2026-12-11
+
 ### Security
 - Headers that an `Auth` subclass adds or changes under a name other than `Authorization` (`X-Api-Key`, a signature header...) are no longer sent to another host, nor from https to http, when following a redirect. Before, only `Authorization`, `Cookie` and `Proxy-Authorization` were dropped, so such credentials reached the redirect target with `auths`, `auth=` and `AsyncClient(auth=...)`. Headers given in `headers=` are still sent, unless the auth changed them.
 - The `method` of a request is validated as an http token before anything is sent, and `ValueError` is raised otherwise. Before, `HTTPClient.request()` and `stream()`, `AsyncClient.request()` and `stream()` and `SSEClient.connect()` wrote it to the HTTP/1.1 request line as given, so a method with spaces and CR LF could replace the request target while keeping the application's headers, or add whole requests to a pooled connection. Added `http_parser.validate_method()`.
@@ -619,7 +621,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - https
 
 
-[Unreleased]: https://github.com/sonic182/aiosonic/compare/1.4.2..HEAD
+[Unreleased]: https://github.com/sonic182/aiosonic/compare/1.5.0..HEAD
+[1.5.0]: https://github.com/sonic182/aiosonic/compare/1.4.2..1.5.0
 [1.4.2]: https://github.com/sonic182/aiosonic/compare/1.4.1..1.4.2
 [1.4.1]: https://github.com/sonic182/aiosonic/compare/1.4.0..1.4.1
 [1.4.0]: https://github.com/sonic182/aiosonic/compare/1.3.3..1.4.0
