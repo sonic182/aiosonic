@@ -370,6 +370,7 @@ class HttpResponse:
                     size_since_sleep += len(data)
                     if size_since_sleep >= _STREAM_CHUNK_SIZE:
                         size_since_sleep = 0
+                        # One small chunk can decompress to many pieces: let other tasks run every 64 KiB given.
                         await asyncio.sleep(0)
         if decompressor:
             tail = decompressor.flush()
