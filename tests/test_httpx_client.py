@@ -90,6 +90,22 @@ async def test_stream(http_serv):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_iterate_decompressed_body_in_pieces(http_serv):
+    lines = ["a" * 65535, "b" * 200000, "c"]
+    async with AsyncClient(base_url=http_serv) as client:
+        async with client.stream("GET", "/long_lines_gzip") as response:
+            assert [line async for line in response.aiter_lines()] == lines
+
+        async with client.stream("GET", "/long_lines_gzip") as response:
+            assert [len(text) async for text in response.aiter_text()] == [65536] * 4 + [3395]
+
+        response = await client.get("/long_lines_gzip")
+        assert [len(chunk) async for chunk in response.aiter_bytes()] == [65536] * 4 + [3395]
+        assert [line async for line in response.aiter_lines()] == lines
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_event_hooks(http_serv):
     seen = []
 

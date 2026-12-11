@@ -1,6 +1,6 @@
 """Response body decompression helpers."""
 
-from typing import Optional
+from typing import Iterator, Optional
 from zlib import MAX_WBITS, decompressobj
 
 from aiosonic.exceptions import DecompressionError
@@ -43,6 +43,25 @@ class BoundedDecompressor:
             DecompressionError: If the total output would exceed ``max_size``.
         """
         return self._account(self._decompressor.decompress(data, self._max_size - self._produced + 1))
+
+    def feed_pieces(self, data: bytes, size: int) -> Iterator[bytes]:
+        """Decompress a chunk of data in pieces of a limited size.
+
+        Args:
+            data (bytes): The next chunk of compressed data.
+            size (int): Maximum number of bytes of each piece.
+
+        Yields:
+            bytes: The next piece of the data decompressed from the chunk.
+
+        Raises:
+            DecompressionError: If the total output would exceed ``max_size``.
+        """
+        while data and not self._decompressor.eof:
+            out = self._decompressor.decompress(data, min(size, self._max_size - self._produced + 1))
+            data = self._decompressor.unconsumed_tail
+            if out:
+                yield self._account(out)
 
     def flush(self) -> bytes:
         """Get the data still buffered once all the chunks were fed.

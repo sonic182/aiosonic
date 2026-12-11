@@ -819,6 +819,43 @@ async def test_iter_lines(http_serv):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
+async def test_iter_bytes_limits_pieces_of_decompressed_body(http_serv):
+    """A small gzip body that decompresses to a big one comes in pieces of 64 KiB, other tasks running in between."""
+    ticks = 0
+
+    async def tick():
+        nonlocal ticks
+        while True:
+            await asyncio.sleep(0)
+            ticks += 1
+
+    ticker = asyncio.create_task(tick())
+    try:
+        async with aiosonic.HTTPClient() as client:
+            for stream in (True, False):
+                res = await client.request(http_serv + "/long_lines_gzip", "GET", stream=stream)
+                sizes, ticks_seen = [], []
+                async for chunk in res.iter_bytes():
+                    sizes.append(len(chunk))
+                    ticks_seen.append(ticks)
+                assert sizes == [65536] * 4 + [3395]
+                assert len(set(ticks_seen)) == len(sizes)
+    finally:
+        ticker.cancel()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_iter_lines_joins_lines_split_between_pieces(http_serv):
+    """iter_lines gives whole lines when a line, or its CRLF, is split between pieces of the body."""
+    async with aiosonic.HTTPClient() as client:
+        for stream in (True, False):
+            res = await client.request(http_serv + "/long_lines_gzip", "GET", stream=stream)
+            assert [line async for line in res.iter_lines()] == ["a" * 65535, "b" * 200000, "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
 async def test_head_and_options(http_serv):
     """HEAD gives no body and does not hang, OPTIONS is sent with its method."""
     async with aiosonic.HTTPClient() as client:
@@ -1039,6 +1076,35 @@ def test_redirect_to_other_host_drops_credentials():
     )
 
     assert "Authorization" not in headers and "Cookie" not in headers
+    assert headers["X-Keep"] == "1"
+
+
+@pytest.mark.parametrize(
+    "current_url, location, kept",
+    [
+        ("https://first.example/", "https://other.example/x", False),
+        ("https://first.example/", "http://first.example/x", False),
+        ("https://first.example/", "/x", True),
+        ("http://first.example/", "https://first.example/x", True),
+    ],
+)
+def test_redirect_drops_headers_of_the_auth_like_credentials(current_url, location, kept):
+    """The headers the auth of the request added leave with Authorization, on another host or an https downgrade."""
+    client = aiosonic.HTTPClient()
+    headers = HttpHeaders({"Authorization": "Bearer abc", "X-Api-Key": "key", "X-Signature": "sig", "X-Keep": "1"})
+
+    client._handle_redirect(
+        current_urlparsed=urlparse(current_url),
+        headers=headers,
+        response=_redirect_response(302, location),
+        max_redirects=5,
+        method="GET",
+        body=b"",
+        transfer_chunked=False,
+        auth_headers=frozenset({"authorization", "x-api-key", "x-signature"}),
+    )
+
+    assert [name in headers for name in ("Authorization", "X-Api-Key", "X-Signature")] == [kept] * 3
     assert headers["X-Keep"] == "1"
 
 

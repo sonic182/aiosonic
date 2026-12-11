@@ -28,6 +28,12 @@ def validate_header(key: str, value: str) -> None:
         raise ValueError(f"invalid header value for {key!r}: contains a disallowed control character")
 
 
+def validate_method(method: str) -> None:
+    """Reject http methods that are not a token, as they could alter the request line or split the request."""
+    if not _TOKEN_RE.fullmatch(method):
+        raise ValueError(f"invalid http method: {method!r}")
+
+
 # Functions with cache
 @lru_cache(maxsize=_LRU_CACHE_SIZE)
 def get_url_parsed(url: str) -> ParseResult:

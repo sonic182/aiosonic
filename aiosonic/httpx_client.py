@@ -240,11 +240,10 @@ class Response:
 
     async def aiter_bytes(self) -> AsyncIterator[bytes]:
         """Iterate over the body, decompressing gzip and deflate bodies as they arrive."""
-        if self._read:
-            if self._response.body:
-                yield self._response.body
+        if not self._read:
+            self._start_stream()
+        elif not self._response.body:
             return
-        self._start_stream()
         async with aclosing(self._response.iter_bytes()) as chunks:
             async for chunk in chunks:
                 yield chunk
@@ -263,14 +262,18 @@ class Response:
 
     async def aiter_lines(self) -> AsyncIterator[str]:
         """Iterate over the decoded body line by line, without the line terminators."""
-        pending = ""
+        pending: List[str] = []
         async with aclosing(self.aiter_text()) as texts:
             async for text in texts:
-                *lines, pending = (pending + text).split("\n")
-                for line in lines:
-                    yield line.removesuffix("\r")
-        if pending:
-            yield pending.removesuffix("\r")
+                pending.append(text)
+                if "\n" in text:
+                    lines = "".join(pending).split("\n")
+                    pending = [lines.pop()]
+                    for line in lines:
+                        yield line.removesuffix("\r")
+        tail = "".join(pending)
+        if tail:
+            yield tail.removesuffix("\r")
 
     async def aclose(self):
         """Release the connection of a response whose body was not fully read."""

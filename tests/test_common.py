@@ -10,10 +10,11 @@ from aiosonic.compression import (
     DEFAULT_MAX_DECOMPRESSED_SIZE,
     DEFLATE_WBITS,
     GZIP_WBITS,
+    BoundedDecompressor,
     decompress_bounded,
 )
 from aiosonic.exceptions import DecompressionError, HttpParsingError, MissingWriterException
-from aiosonic.http_parser import add_header, add_headers
+from aiosonic.http_parser import add_header, add_headers, validate_method
 
 
 def test_headers_retrival():
@@ -109,6 +110,30 @@ def test_add_header_allows_normal_values():
         "Content-Type": "text/html; charset=utf-8",
         "X-Tabbed": "value\twith\ttab",
     }
+
+
+@pytest.mark.parametrize("method", ["GET", "patch", "M-SEARCH", "VERSION-CONTROL"])
+def test_validate_method_allows_tokens(method):
+    """Test that standard and extension methods, in any case, still pass."""
+    validate_method(method)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "",
+        "GET ",
+        "GET\n",
+        "GET\r\nX-Injected: pwned\r\n\r\nGET",
+        "GET /other HTTP/1.1\r\nX-Ignore:",
+        "GET\t/other",
+        "G\u00c9T",
+    ],
+)
+def test_validate_method_rejects_non_tokens(method):
+    """Test that a method which is not a token, like one with spaces or CR/LF, is rejected."""
+    with pytest.raises(ValueError):
+        validate_method(method)
 
 
 def test_prepare_request_headers_rejects_crlf_injection(mocker):
@@ -296,6 +321,25 @@ def test_decompress_bounded_deflate_rejects_bomb():
     compressed = zlib.compress(b"\x00" * 1_000_000, level=9)
     with pytest.raises(DecompressionError):
         decompress_bounded(compressed, DEFLATE_WBITS, 1_000)
+
+
+def test_feed_pieces_limits_the_size_of_each_piece():
+    """Test that feed_pieces gives the output in pieces of the asked size, also with data after the gzip stream."""
+    payload = b"\n" * 1_000_000
+    decompressor = BoundedDecompressor(GZIP_WBITS, len(payload))
+    pieces = list(decompressor.feed_pieces(gzip.compress(payload) + b"trailing data", 65536))
+    assert max(len(piece) for piece in pieces) == 65536
+    assert b"".join(pieces) + decompressor.flush() == payload
+    assert list(decompressor.feed_pieces(b"more trailing data", 65536)) == []
+
+
+def test_feed_pieces_rejects_bomb():
+    """Test that feed_pieces stops with DecompressionError once the output would exceed the size limit."""
+    decompressor = BoundedDecompressor(GZIP_WBITS, 100_000)
+    pieces = decompressor.feed_pieces(gzip.compress(b"\x00" * 1_000_000, compresslevel=9), 65536)
+    assert len(next(pieces)) == 65536
+    with pytest.raises(DecompressionError):
+        next(pieces)
 
 
 def test_set_body_enforces_max_decompressed_size():

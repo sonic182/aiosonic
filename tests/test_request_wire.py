@@ -1,12 +1,14 @@
 """Exercise request serialization through the public client and a raw HTTP peer."""
 
 import asyncio
-from typing import Optional
+from typing import Optional, Union
 
 import pytest
 
-from aiosonic import HTTPClient, VERSION
+from aiosonic import HTTPClient, SSEClient, VERSION
+from aiosonic.auth import Auth
 from aiosonic.exceptions import ConnectionDisconnected
+from aiosonic.httpx_client import AsyncClient
 from aiosonic.proxy import Proxy
 
 
@@ -182,6 +184,100 @@ async def test_post_see_other_redirect_is_sent_as_get_without_body() -> None:
     assert b"content-length" not in second.lower() and b"content-type" not in second.lower()
 
 
+class _ApiKeyAuth(Auth):
+    def apply(self, headers, method, url):
+        headers["Authorization"] = "Bearer token"
+        headers["X-Api-Key"] = "key"
+        headers["X-Tenant"] = "private"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["auths", "auth", "async_client"])
+async def test_headers_of_custom_auth_stay_on_their_host(entry: str) -> None:
+    """Send what an Auth subclass adds or changes through a same host redirect, but not to another host."""
+    seen = []
+    other_port = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while True:
+                lines = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+                path = lines[0].split()[1]
+                fields = dict(line.lower().split(": ", 1) for line in lines[1:-2])
+                seen.append((path, {name: fields.get(name) for name in ("authorization", "x-api-key", "x-tenant")}))
+                assert fields["x-keep"] == "1"
+                location = {"/start": "/same", "/same": f"http://127.0.0.1:{other_port[0]}/other"}.get(path)
+                head = f"302 Found\r\nLocation: {location}\r\n" if location else "200 OK\r\n"
+                writer.write(f"HTTP/1.1 {head}Content-Length: 0\r\n\r\n".encode())
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    api_server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    other_server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with api_server, other_server:
+        other_port.append(other_server.sockets[0].getsockname()[1])
+        api_host = f"127.0.0.1:{api_server.sockets[0].getsockname()[1]}"
+        url = f"http://{api_host}/start"
+        headers = {"X-Tenant": "public", "X-Keep": "1"}
+        if entry == "async_client":
+            async with AsyncClient(auth=_ApiKeyAuth(), follow_redirects=True) as client:
+                assert (await client.get(url, headers=headers)).status_code == 200
+        else:
+            auths = {api_host: _ApiKeyAuth()} if entry == "auths" else None
+            async with HTTPClient(auths=auths, follow=True) as client:
+                response = await client.get(url, headers=headers, auth=None if auths else _ApiKeyAuth())
+                assert response.status_code == 200
+
+    sent = {"authorization": "bearer token", "x-api-key": "key", "x-tenant": "private"}
+    assert seen == [("/start", sent), ("/same", sent), ("/other", dict.fromkeys(sent))]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("entry", ["request", "stream", "httpx_request", "httpx_stream", "sse"])
+async def test_method_that_is_not_a_token_is_refused(entry: str) -> None:
+    """Refuse a method that would replace the request target, before anything reaches the server."""
+    received = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            received.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    method = "GET /other HTTP/1.1\r\nX-Ignore:"
+    headers = {"Authorization": "Bearer token"}
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/resource"
+        async with HTTPClient() as client, AsyncClient() as httpx_client:
+            with pytest.raises(ValueError, match="invalid http method"):
+                if entry == "request":
+                    await client.request(url, method=method, headers=headers)
+                elif entry == "stream":
+                    async with client.stream(method, url, headers=headers):
+                        pass
+                elif entry == "httpx_request":
+                    await httpx_client.request(method, url, headers=headers)
+                elif entry == "httpx_stream":
+                    async with httpx_client.stream(method, url, headers=headers):
+                        pass
+                else:
+                    await SSEClient(client).connect(url, method=method, headers=headers)
+
+            response = await client.request(url, method="get", headers=headers)
+            assert await response.content() == b"ok"
+
+    assert len(received) == 1
+    assert received[0].startswith(b"GET /resource HTTP/1.1\r\n")
+
+
 @pytest.mark.asyncio
 async def test_secure_cookies_stay_on_https(ssl_context) -> None:
     """Send a Secure cookie only over https, also after an https to http redirect, and let http not replace it."""
@@ -265,3 +361,45 @@ async def test_chunked_response_with_header_whitespace(framing: bytes, connectio
                 assert await response.content() == b"hello"
 
     assert len(connections) == connections_used
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "method, headers, data, framing, body",
+    [
+        ("GET", {"Content-Length": "4"}, b"data", [], b""),
+        ("GET", {"transfer-encoding": "chunked"}, None, [], b""),
+        ("POST", {"Content-Length": "4"}, None, [b"content-length: 0"], b""),
+        ("POST", {"Transfer-Encoding": "chunked"}, None, [], b""),
+        ("POST", {"Transfer-Encoding": "chunked", "content-length": "9"}, b"data", [b"content-length: 4"], b"data"),
+        ("POST", {"Content-Length": "9"}, [b"data"], [b"transfer-encoding: chunked"], b"4\r\ndata\r\n0\r\n\r\n"),
+    ],
+)
+async def test_caller_framing_headers_follow_the_body_sent(
+    method: str, headers: dict, data: Union[bytes, list, None], framing: list, body: bytes
+) -> None:
+    """Send only the Content-Length or Transfer-Encoding that describes the body written, whatever the caller gave."""
+    received: asyncio.Future = asyncio.get_running_loop().create_future()
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            head = await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+            await writer.drain()
+            received.set_result(head + await reader.read())
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with HTTPClient() as client:
+            data = iter(data) if isinstance(data, list) else data
+            response = await client.request(url, method=method, headers=headers, data=data)
+            assert await response.content() == b"ok"
+        head, _, sent = (await asyncio.wait_for(received, 5)).partition(b"\r\n\r\n")
+
+    lines = head.lower().split(b"\r\n")
+    assert [line for line in lines if line.startswith((b"content-length", b"transfer-encoding"))] == framing
+    assert sent == body
