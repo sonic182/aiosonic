@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import socket
 import ssl
 import time
 from asyncio import StreamReader, StreamWriter, open_connection
@@ -9,6 +10,7 @@ from ssl import SSLContext
 from typing import Dict, NoReturn, Optional, Tuple
 from urllib.parse import ParseResult
 
+import aiohappyeyeballs
 import h2.config
 import h2.connection
 import h2.events
@@ -244,6 +246,7 @@ class Connection:
         key = connection_key(urlparsed)
 
         dns_info_copy = dns_info.copy()
+        addresses = dns_info_copy.pop("addresses", None)
         uds = dns_info_copy.pop("uds", None)
         dns_info_copy["server_hostname"] = dns_info_copy.pop("hostname")
         dns_info_copy["flags"] = dns_info_copy["flags"] | keepalive_flags()
@@ -265,6 +268,18 @@ class Connection:
                 self.reader, self.writer = await asyncio.open_unix_connection(
                     uds, ssl=ssl_context, server_hostname=dns_info_copy.get("server_hostname")
                 )
+            elif addresses:
+                port = default_port(urlparsed)
+                addr_infos = [_tcp_addr_info(record, port) for record in addresses]
+                addr_infos.sort(key=lambda info: info[0] != socket.AF_INET6)
+                sock = await aiohappyeyeballs.start_connection(addr_infos, happy_eyeballs_delay=0.25, interleave=1)
+                try:
+                    self.reader, self.writer = await open_connection(
+                        sock=sock, ssl=ssl_context, server_hostname=dns_info_copy.get("server_hostname")
+                    )
+                except BaseException:
+                    sock.close()
+                    raise
             else:
                 dns_info_copy["port"] = default_port(urlparsed)
                 self.reader, self.writer = await open_connection(**dns_info_copy, ssl=ssl_context)
@@ -384,6 +399,17 @@ class Connection:
 
         if not self.blocked:
             self.release()
+
+
+def _tcp_addr_info(record: dict, port: int) -> aiohappyeyeballs.AddrInfoType:
+    family, host = record["family"], record["host"]
+    if family == socket.AF_INET6:
+        address, _, zone = host.partition("%")
+        scope = int(zone) if zone.isdigit() else socket.if_nametoindex(zone) if zone else 0
+        sockaddr = (address, port, 0, scope)
+    else:
+        sockaddr = (host, port)
+    return family, socket.SOCK_STREAM, record["proto"], "", sockaddr
 
 
 def get_default_ssl_context(verify=True, http2=False):

@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Connections can reach IPv6-only hosts and try alternative DNS addresses when the preferred address is slow or unreachable ([#630](https://github.com/sonic182/aiosonic/issues/630)).
+
 ## [1.4.2] 2026-12-09
 
 ### Fixed

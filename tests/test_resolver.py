@@ -79,7 +79,7 @@ async def test_async_resolver_dns_error():
     import aiodns
 
     mock_resolver = MagicMock()
-    mock_resolver.gethostbyname = AsyncMock(side_effect=aiodns.error.DNSError(1, "NXDOMAIN"))
+    mock_resolver.getaddrinfo = AsyncMock(side_effect=aiodns.error.DNSError(1, "NXDOMAIN"))
     with patch("aiosonic.resolver.aiodns") as mock_aiodns:
         mock_aiodns.DNSResolver.return_value = mock_resolver
         mock_aiodns.error.DNSError = aiodns.error.DNSError
@@ -91,9 +91,9 @@ async def test_async_resolver_dns_error():
 @pytest.mark.asyncio
 async def test_async_resolver_empty_hosts():
     mock_resp = MagicMock()
-    mock_resp.addresses = []
+    mock_resp.nodes = []
     mock_resolver = MagicMock()
-    mock_resolver.gethostbyname = AsyncMock(return_value=mock_resp)
+    mock_resolver.getaddrinfo = AsyncMock(return_value=mock_resp)
     with patch("aiosonic.resolver.aiodns") as mock_aiodns:
         import aiodns
 

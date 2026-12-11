@@ -1,7 +1,6 @@
 """Connector stuffs."""
 
 from __future__ import annotations
-import random
 from asyncio import sleep as asyncio_sleep
 from asyncio import wait_for
 from typing import TYPE_CHECKING, Any, Dict, Optional, Tuple, Union
@@ -166,7 +165,11 @@ class TCPConnector:
             if self.cache is not None:
                 self.cache.set(key, dns_data)
         assert isinstance(dns_data, list)
-        return random.choice(dns_data)
+        if not dns_data:
+            raise OSError("DNS lookup returned no addresses")
+        if len(dns_data) == 1:
+            return dns_data[0]
+        return {**dns_data[0], "addresses": dns_data}
 
 
 def _check_pool_configs(configs) -> Dict[str, PoolConfig]:

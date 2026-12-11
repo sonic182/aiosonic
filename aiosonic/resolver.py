@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import asyncio
+import os
 import socket
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List, Type, Union
@@ -48,7 +49,7 @@ class ThreadedResolver(AbstractResolver):
             self._loop = get_loop()
         return self._loop
 
-    async def resolve(self, hostname: str, port: int = 0, family: int = socket.AF_INET) -> List[Dict[str, Any]]:
+    async def resolve(self, hostname: str, port: int = 0, family: int = socket.AF_UNSPEC) -> List[Dict[str, Any]]:
         try:
             infos = await self.loop.getaddrinfo(
                 hostname,
@@ -105,20 +106,23 @@ class AsyncResolver(AbstractResolver):
         self._loop = get_loop()
         self._resolver = aiodns.DNSResolver(*args, loop=self._loop, **kwargs)
 
-    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_INET) -> List[Dict[str, Any]]:
+    async def resolve(self, host: str, port: int = 0, family: int = socket.AF_UNSPEC) -> List[Dict[str, Any]]:
         try:
-            resp = await self._resolver.gethostbyname(host, family)
+            resp = await self._resolver.getaddrinfo(host, family=family, port=port, type=socket.SOCK_STREAM)
         except aiodns.error.DNSError as exc:
-            msg = exc.args[1] if len(exc.args) >= 1 else "DNS lookup failed"
+            msg = exc.args[1] if len(exc.args) > 1 else "DNS lookup failed"
             raise OSError(msg) from exc
         hosts = []
-        for address in resp.addresses:
+        for node in resp.nodes:
+            address = os.fsdecode(node.addr[0])
+            if node.family == socket.AF_INET6 and node.addr[3]:
+                address = f"{address}%{node.addr[3]}"
             hosts.append(
                 {
                     "hostname": host,
                     "host": address,
                     "port": port,
-                    "family": family,
+                    "family": node.family,
                     "proto": 0,
                     "flags": socket.AI_NUMERICHOST | socket.AI_NUMERICSERV,
                 }

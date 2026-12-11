@@ -75,11 +75,7 @@ async def test_get_with_only_loopback_interfaces(http_serv, mocker, hostname):
 async def test_simple_get_aiodns(http_serv, mocker):
     """Test simple get with aiodns"""
 
-    async def foo(*args):
-        return mocker.MagicMock(addresses=["127.0.0.1"])
-
-    mocker.patch("aiodns.DNSResolver.gethostbyname", new=foo)
-    resolver = AsyncResolver(nameservers=["8.8.8.8", "8.8.4.4"])
+    resolver = AsyncResolver()
 
     url = http_serv
 
@@ -1118,3 +1114,60 @@ def test_redirect_to_other_host_sends_its_own_cookies_only():
     _follow_redirect(client, headers, "http://first.example/", "http://other.example/x")
 
     assert headers["Cookie"] == "sid=xyz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("resolver_cls", [ThreadedResolver, AsyncResolver])
+async def test_ipv6_only_request(resolver_cls):
+    async def respond(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    try:
+        server = await asyncio.start_server(respond, "::1", 0)
+    except OSError:
+        pytest.skip("IPv6 loopback unavailable")
+
+    async with server, aiosonic.HTTPClient(TCPConnector(resolver=resolver_cls())) as client:
+        port = server.sockets[0].getsockname()[1]
+        response = await client.get(f"http://[::1]:{port}/")
+        assert await response.content() == b"ok"
+
+
+@pytest.mark.asyncio
+async def test_stalled_ipv6_falls_back_to_ipv4_and_reuses_dns(http_serv, mocker):
+    loop = asyncio.get_running_loop()
+    port = urlparse(http_serv).port
+    lookup = mocker.patch.object(
+        loop,
+        "getaddrinfo",
+        return_value=[
+            (socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("127.0.0.1", port)),
+            (socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", ("::1", port, 0, 0)),
+        ],
+    )
+    sock_connect = loop.sock_connect
+    cancelled = []
+
+    async def connect(sock, address):
+        if sock.family == socket.AF_INET6:
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.append(sock)
+        return await sock_connect(sock, address)
+
+    mocker.patch.object(loop, "sock_connect", side_effect=connect)
+    async with aiosonic.HTTPClient(TCPConnector(timeouts=Timeouts(sock_connect=3))) as client:
+        for _ in range(2):
+            response = await client.get(f"http://dual.example:{port}/", headers={"Connection": "close"})
+            assert await response.content() == b"Hello, world"
+
+    assert len(cancelled) == 2
+    assert all(sock.fileno() == -1 for sock in cancelled)
+    lookup.assert_awaited_once()
