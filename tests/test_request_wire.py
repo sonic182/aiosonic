@@ -406,6 +406,7 @@ async def test_chunked_response_with_header_whitespace(framing: bytes, connectio
     [
         ("GET", {"Content-Length": "4"}, b"data", [], b""),
         ("GET", {"transfer-encoding": "chunked"}, None, [], b""),
+        ("get", {"Content-Length": "4"}, b"data", [], b""),
         ("POST", {"Content-Length": "4"}, None, [b"content-length: 0"], b""),
         ("POST", {"Transfer-Encoding": "chunked"}, None, [], b""),
         ("POST", {"Transfer-Encoding": "chunked", "content-length": "9"}, b"data", [b"content-length: 4"], b"data"),

@@ -96,8 +96,9 @@ async def test_request_bodies(http_serv):
 
 @pytest.mark.asyncio
 async def test_files_file_object_sends_basename():
-    form = _build_body(None, None, {"foo": open("tests/files/bar.txt", "rb")})
-    body, _ = await form.get_body_size()
+    with open("tests/files/bar.txt", "rb") as file:
+        form = _build_body(None, None, {"foo": file})
+        body, _ = await form.get_body_size()
     assert b'name="foo"; filename="bar.txt"\r\n' in body
 
 

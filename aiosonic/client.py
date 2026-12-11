@@ -720,7 +720,7 @@ async def _build_body(
     """
     declared_length = headers.pop("Content-Length", None)
     headers.pop("Transfer-Encoding", None)
-    if method == "GET":
+    if method.upper() == "GET":
         return b"", None, True
     if isinstance(data, MultipartForm):
         body, size = await data.get_body_size()
