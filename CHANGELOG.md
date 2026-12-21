@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- When a multipart upload stops early, aiosonic closes files it opened, waiting for any in-progress read to finish. An interrupted read leaves caller-supplied files open.
+
 ## [1.5.0] 2026-12-11
 
 ### Security

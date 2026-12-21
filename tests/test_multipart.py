@@ -1,6 +1,11 @@
+import asyncio
+from contextlib import aclosing
 from io import BytesIO
+from pathlib import Path
+from typing import AsyncGenerator, AsyncIterator
 
 import pytest
+from pytest_mock import MockerFixture
 
 import aiosonic
 from aiosonic.client import MultipartFile, _send_multipart
@@ -27,6 +32,151 @@ async def test_multipartform_separates_file_content_from_boundary():
     body, _ = await form.get_body_size()
 
     assert b"ABC\r\n--test-boundary\r\n" in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form_body", [True, False])
+@pytest.mark.parametrize("read_data", [True, False])
+async def test_interrupted_multipart_file(form_body: bool, read_data: bool) -> None:
+    """The two readers open path-backed files at different points in the body."""
+    path = Path("tests/files/bar.txt")
+    part = MultipartFile(str(path))
+    if form_body:
+        form = MultipartForm()
+        form.add_field("file", part)
+        body = form.get_buffer()
+    else:
+        body = await _send_multipart({"file": part}, "boundary", {})
+    async with aclosing(body):
+        await anext(body)
+        assert part._file_obj is None
+        assert b'filename="bar.txt"' in await anext(body)
+        assert (part._file_obj is None) is form_body
+        if read_data:
+            assert await anext(body) == path.read_bytes()
+            assert not part.file_obj.closed
+    if read_data or not form_body:
+        assert part.file_obj.closed
+    else:
+        assert part._file_obj is None
+
+
+@pytest.mark.asyncio
+async def test_add_file_keeps_eager_open_and_releases_unused_files(tmp_path: Path) -> None:
+    path = tmp_path / "input.txt"
+    form = MultipartForm()
+    with pytest.raises(FileNotFoundError):
+        form.add_file("file", str(path))
+    path.write_bytes(b"first")
+    form.add_file("file", str(path))
+    handle = form.fields[0][1]
+    assert not handle.closed
+    with BytesIO(b"caller") as supplied:
+        form.add_field("other", supplied)
+        async with aclosing(form.get_buffer()) as body:
+            await anext(body)
+            assert b'filename="input.txt"' in await anext(body)
+        assert handle.closed
+        assert not supplied.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form_body", [True, False])
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_supplied_file_lifetime(form_body: bool, interrupted: bool) -> None:
+    """Previously open streams close on success and stay with the caller on interruption."""
+    with BytesIO(b"data") as supplied:
+        if form_body:
+            form = MultipartForm()
+            form.add_field("file", supplied, "file.txt")
+            body = form.get_buffer()
+        else:
+            body = await _send_multipart({"file": MultipartFile(supplied)}, "boundary", {})
+        async with aclosing(body):
+            await anext(body)
+            await anext(body)
+            assert await anext(body) == b"data"
+            if not interrupted:
+                async for _ in body:
+                    pass
+        assert supplied.closed is not interrupted
+
+
+@pytest.mark.asyncio
+async def test_multipart_cancel_waits_for_worker_before_closing(mocker: MockerFixture) -> None:
+    """Close the active file only once the worker releases it, and the unused file immediately."""
+    form = MultipartForm()
+    form.add_file("first", "tests/files/bar.txt")
+    form.add_file("second", "tests/files/bar.txt")
+    first, second = (field[1] for field in form.fields)
+    reading = asyncio.Event()
+    pending = asyncio.get_running_loop().create_future()
+
+    def submit(*args: object) -> asyncio.Future:
+        reading.set()
+        return pending
+
+    mocker.patch("aiosonic.multipart.get_loop").return_value.run_in_executor.side_effect = submit
+    task = asyncio.create_task(form.get_body_size())
+    await asyncio.wait_for(reading.wait(), 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not first.closed and not pending.done()
+    assert second.closed
+    pending.set_result(b"bar")
+    await asyncio.sleep(0)
+    assert first.closed
+
+
+@pytest.mark.asyncio
+async def test_multipart_preserves_read_error(mocker: MockerFixture, caplog: pytest.LogCaptureFixture) -> None:
+    class BrokenFile(BytesIO):
+        def read(self, size: int = -1) -> bytes:
+            raise ValueError("read failed")
+
+        def close(self) -> None:
+            super().close()
+            raise OSError("close failed")
+
+    part = BrokenFile()
+    mocker.patch("aiosonic.multipart.open", return_value=part, create=True)
+    form = MultipartForm()
+    form.add_file("file", "input.txt")
+    with pytest.raises(ValueError, match="read failed"):
+        await form.get_body_size()
+    assert part.closed
+    assert "close failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_early_response_closes_only_the_clients_multipart_generator(
+    http2_serv: str, mocker: MockerFixture
+) -> None:
+    """A transport can return before it finishes consuming a request."""
+    path = Path("tests/files/bar.txt")
+    payload = path.read_bytes()
+    part = MultipartFile(str(path))
+
+    async def respond(headers: object, body: AsyncIterator[bytes]) -> aiosonic.HttpResponse:
+        async for chunk in body:
+            if chunk == payload:
+                break
+        response = aiosonic.HttpResponse()
+        response.response_initial = {"version": "2", "code": "413"}
+        return response
+
+    async def source() -> AsyncGenerator[bytes, None]:
+        yield payload
+        yield b"remaining"
+
+    mocker.patch("aiosonic.connection.Connection.http2_request", side_effect=respond)
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+        response = await client.post(http2_serv, data={"file": part}, multipart=True)
+        assert response.status_code == 413 and part.file_obj.closed
+        async with aclosing(source()) as body:
+            assert (await client.post(http2_serv, data=body)).status_code == 413
+            assert await anext(body) == b"remaining"
 
 
 @pytest.mark.asyncio
