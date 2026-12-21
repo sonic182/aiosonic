@@ -360,8 +360,7 @@ async def test_request_timeout(http_serv, mocker):
     async def long_request(*_args, **_kwargs):
         await asyncio.sleep(3)
 
-    _connect = mocker.patch("aiosonic.client._do_request", new=long_request)
-    _connect.return_value = long_request()
+    mocker.patch("aiosonic.client._do_request", new=long_request)
     connector = TCPConnector(timeouts=Timeouts(request_timeout=0.2))
     async with aiosonic.HTTPClient(connector) as client:
         with pytest.raises(RequestTimeout):
@@ -582,13 +581,12 @@ async def test_connection_error(mocker):
         conn.writer = None
         return conn
 
-    acquire = mocker.patch("aiosonic.TCPConnector.acquire", new=get_conn)
+    mocker.patch("aiosonic.TCPConnector.acquire", new=get_conn)
     connector = mocker.MagicMock(conn_max_requests=100)
 
     async def connect(*args, **kwargs):
         return None, None
 
-    acquire.return_value = get_conn()
     connector.release.return_value = asyncio.Future()
     connector.release.return_value.set_result(True)
 

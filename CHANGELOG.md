@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Running the request timeout and connection error tests no longer emits warnings about unawaited coroutines.
+
 ## [1.5.0] 2026-12-11
 
 ### Security
