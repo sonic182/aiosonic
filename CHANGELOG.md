@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- An empty request iterator over HTTP/2 ends the upload, so a server waiting for the complete body can send its response.
+
 ## [1.5.0] 2026-12-11
 
 ### Security
