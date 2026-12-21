@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- With `follow=True`, a redirect without a `Location` or with an empty one returns its response and body. Previously the client repeated the original request, including POST, until it raised `MaxRedirects`.
+
 ## [1.5.0] 2026-12-11
 
 ### Security

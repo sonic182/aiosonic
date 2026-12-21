@@ -156,6 +156,34 @@ async def test_retries_exhausted_on_stale_connections() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("location", [b"", b"Location: \r\n"])
+async def test_redirect_without_target_keeps_the_response(location: bytes) -> None:
+    """A 307 without a target must not resend a POST or close a streamed body."""
+    bodies = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            bodies.append(await reader.readexactly(4))
+            writer.write(
+                b"HTTP/1.1 307 Redirect\r\n" + location + b"Content-Length: 4\r\nConnection: close\r\n\r\ndone"
+            )
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server, HTTPClient(follow=True) as client:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}/"
+        async with client.stream("POST", url, data=b"once") as response:
+            assert response.status_code == 307
+            assert response.history == []
+            assert await response.content() == b"done"
+    assert bodies == [b"once"]
+
+
+@pytest.mark.asyncio
 async def test_post_see_other_redirect_is_sent_as_get_without_body() -> None:
     """Follow a 303 after a POST with a GET that drops the body and its headers."""
     requests = []
