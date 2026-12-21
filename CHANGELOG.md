@@ -6,6 +6,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- Reading the body of an HTTP/2 stream reset after its headers now raises `ConnectionDisconnected` after any bytes already received. Previously the reader could wait forever.
+
 ## [1.5.0] 2026-12-11
 
 ### Security

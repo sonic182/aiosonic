@@ -782,6 +782,25 @@ async def test_h2_stream_reset_leaves_client_usable(http2_serv):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_h2_stream_reset_after_headers_interrupts_body(http2_serv: str) -> None:
+    """A reset after a partial response wakes its reader and keeps the session usable."""
+    config = Http2Config(max_streams=1)
+    async with aiosonic.HTTPClient(http2=True, http2_config=config, verify_ssl=False) as client:
+        response = await client.get(http2_serv + "/reset-body")
+        assert response.status_code == 200
+        chunks = response.read_chunks()
+        assert await anext(chunks) == b"partial body"
+        with pytest.raises(ConnectionDisconnected):
+            await asyncio.wait_for(anext(chunks), 2)
+        with pytest.raises(ConnectionDisconnected):
+            await asyncio.wait_for(response.content(), 2)
+
+        after = await client.get(http2_serv)
+        assert await after.content() == b"Hello World"
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_h2_response_cookies_are_kept(http2_serv):
     """Cookies set by an HTTP/2 response are parsed, kept by the client and sent back; a malformed one is skipped."""

@@ -18,6 +18,11 @@ function onRequest(req, res) {
       res.write('partial body');
     break;
 
+    case '/reset-body':
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('partial body', () => req.stream.close(constants.NGHTTP2_CANCEL));
+    break;
+
     case '/reset':
       req.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
     break;
