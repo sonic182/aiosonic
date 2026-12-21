@@ -14,6 +14,7 @@ from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from functools import lru_cache, partial
 from http import HTTPStatus, cookies
+from inspect import isasyncgen as _isasyncgen
 from inspect import isawaitable
 from io import IOBase
 from json import dumps as json_dumps
@@ -44,7 +45,7 @@ from aiosonic.exceptions import (
     TimeoutException,
 )
 from aiosonic.http2 import Http2Config
-from aiosonic.multipart import MultipartFile, MultipartForm
+from aiosonic.multipart import MultipartFile, MultipartForm, _file_chunks
 from aiosonic.proxy import Proxy, proxy_from_environment
 from aiosonic.resolver import get_loop
 from aiosonic.timeout import Timeouts
@@ -641,11 +642,9 @@ async def _send_multipart(
             yield (f"--{boundary}{CRLF}").encode()
 
             if isinstance(val, IOBase):
-                file_obj = val
-                filename = basename(getattr(file_obj, "name", "file"))
+                filename = basename(getattr(val, "name", "file"))
                 content_type = None
             elif isinstance(val, MultipartFile):
-                file_obj = val.file_obj
                 filename = val.filename
                 content_type = val.content_type
             else:
@@ -657,15 +656,9 @@ async def _send_multipart(
             if content_type:
                 to_write += f"Content-Type: {content_type}{CRLF}"
             to_write += CRLF
-            yield to_write.encode()
-
-            loop = get_loop()
-            while True:
-                chunk = await loop.run_in_executor(None, file_obj.read, chunk_size)
-                if not chunk:
-                    break
-                yield chunk
-            file_obj.close()
+            async with aclosing(_file_chunks(val, chunk_size, header=to_write)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
             yield CRLF.encode()
 
         # final boundary
@@ -778,6 +771,9 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
         except ConnectionDisconnected as exc:
             connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
+        finally:
+            if spec.boundary and _isasyncgen(spec.body):
+                await spec.body.aclose()
 
 
 async def _exchange(

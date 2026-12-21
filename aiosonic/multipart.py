@@ -1,9 +1,14 @@
 from __future__ import annotations
+import asyncio
+import logging
 import os
+from contextlib import aclosing
+from functools import partial
 from io import IOBase
 from os.path import basename
 from secrets import token_hex
-from typing import Optional, Union, cast
+from typing import AsyncGenerator, Dict, Optional, Union, cast
+from weakref import ReferenceType, ref
 
 from aiosonic.resolver import get_loop
 
@@ -70,6 +75,48 @@ class MultipartFile:
         return self._size
 
 
+def _close_interrupted(file_obj: IOBase, pending: Optional[asyncio.Future[bytes]] = None) -> None:
+    """Observe a late read failure without masking the error that stopped the upload."""
+    if pending is not None and not pending.cancelled():
+        pending.exception()
+    try:
+        file_obj.close()
+    except Exception:
+        logging.getLogger("aiosonic").warning("Could not close interrupted multipart file", exc_info=True)
+
+
+async def _file_chunks(
+    part: Union[IOBase, MultipartFile], chunk_size: int, *, owned: bool = False, header: Optional[str] = None
+) -> AsyncGenerator[bytes, None]:
+    """Release files opened by aiosonic even if the consumer stops during a worker read."""
+    if isinstance(part, MultipartFile):
+        owned = part.file_path is not None
+        file_obj = part.file_obj
+    else:
+        file_obj = part
+
+    pending: Optional[asyncio.Future[bytes]] = None
+    try:
+        if header is not None:
+            yield header.encode()
+        loop = get_loop()
+        while True:
+            pending = loop.run_in_executor(None, file_obj.read, chunk_size)
+            data = await asyncio.shield(pending) if owned else await pending
+            if not data:
+                break
+            yield data
+    except BaseException:
+        if owned:
+            if pending is not None and not pending.done():
+                pending.add_done_callback(partial(_close_interrupted, file_obj))
+            else:
+                _close_interrupted(file_obj, pending)
+        raise
+    else:
+        file_obj.close()
+
+
 class MultipartForm:
     """
     A class to handle multipart form data for HTTP requests.
@@ -118,6 +165,7 @@ class MultipartForm:
     def __init__(self):
         """Initializes an empty list for fields and generates a boundary."""
         self.fields = []
+        self._opened_files: Dict[int, ReferenceType[IOBase]] = {}
         self.boundary = f"boundary-{token_hex(16)}"
 
     def add_field(
@@ -148,7 +196,8 @@ class MultipartForm:
     def add_file(self, name: str, file_path: str, filename: Optional[str] = None):
         """Adds a file to the multipart form data.
 
-        The file is opened and it is closed after the request is sent.
+        The file opens immediately. Once body iteration starts, completing
+        or closing the body also closes files opened by this method.
 
         Args:
             name (str): The name of the file field.
@@ -157,16 +206,14 @@ class MultipartForm:
         """
         file = open(file_path, "rb")
         self.add_field(name, file, filename or os.path.basename(file_path))
+        self._opened_files[id(file)] = ref(file)
 
-    async def _read_file(self, file_obj: IOBase):
-        loop = get_loop()
-        while True:
-            data = await loop.run_in_executor(None, file_obj.read, _CHUNK_SIZE)
-            if not data:
-                break
-            yield data
+    def _take_file(self, value: object) -> bool:
+        """Transfer cleanup of an add_file handle without retaining removed fields."""
+        opened = self._opened_files.pop(id(value), None)
+        return opened is not None and opened() is value
 
-    async def _generate_chunks(self):
+    async def _generate_chunks(self) -> AsyncGenerator[bytes, None]:
         """Yields chunks of the multipart buffer containing all fields asynchronously."""
         for field in self.fields:
             yield (f"--{self.boundary}\r\n").encode()
@@ -174,11 +221,10 @@ class MultipartForm:
                 to_write = "Content-Disposition: form-data; " + f'name="{field[0]}"; filename="{field[2]}"\r\n\r\n'
                 yield to_write.encode()
 
-                # Read the file asynchronously
-                file_obj = field[1].file_obj if isinstance(field[1], MultipartFile) else field[1]
-                async for data in self._read_file(file_obj):
-                    yield data
-                file_obj.close()
+                owned = self._take_file(field[1])
+                async with aclosing(_file_chunks(field[1], _CHUNK_SIZE, owned=owned)) as chunks:
+                    async for data in chunks:
+                        yield data
                 yield b"\r\n"
             else:
                 yield (f'Content-Disposition: form-data; name="{field[0]}"\r\n\r\n').encode()
@@ -186,10 +232,18 @@ class MultipartForm:
 
         yield (f"--{self.boundary}--").encode()
 
-    async def get_buffer(self):
+    async def get_buffer(self) -> AsyncGenerator[bytes, None]:
         """Returns an asynchronous iterator that generates the constructed multipart buffer."""
-        async for chunk in self._generate_chunks():
-            yield chunk
+        try:
+            async with aclosing(self._generate_chunks()) as chunks:
+                async for chunk in chunks:
+                    yield chunk
+        finally:
+            if self._opened_files:
+                for field in self.fields:
+                    if self._take_file(field[1]):
+                        _close_interrupted(field[1])
+                self._opened_files.clear()
 
     async def get_body_size(self):
         """Calculate total multipart body size and return with body.
