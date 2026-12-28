@@ -128,7 +128,7 @@ class HttpResponse:
         self.method = ""
         self._remaining: Optional[int] = None
         self.max_decompressed_size = DEFAULT_MAX_DECOMPRESSED_SIZE
-        self._h2_body_interrupted = False
+        self._h2_body_started = False
         self._h2_chunk_queue = None
         self._h2_sem_release = None
         self._h2_flow_cb = None
@@ -302,11 +302,17 @@ class HttpResponse:
         return json_decoder(body)
 
     async def read_chunks(self) -> AsyncIterator[bytes]:
-        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed)."""
-        if self._h2_body_interrupted:
-            raise ConnectionDisconnected()
+        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed).
+
+        Raises:
+            ConnectionDisconnected: If an HTTP/2 stream is reset, or its body is read again after a read that did
+                not reach its end.
+        """
+        if self._h2_body_started and not self.chunks_readed:
+            raise ConnectionDisconnected("HTTP/2 body read was interrupted")
         queue = self._h2_chunk_queue
         if queue is not None:
+            self._h2_body_started = True
             try:
                 while not self.chunks_readed:
                     chunk = await queue.get()
@@ -320,9 +326,6 @@ class HttpResponse:
                 self.chunks_readed = True
             finally:
                 chunk = None
-                self._h2_body_interrupted = not self.chunks_readed
-                if self._h2_body_interrupted:
-                    queue.put_nowait(ConnectionDisconnected())
                 if self._h2_sem_release:
                     self._h2_sem_release()
                     self._h2_sem_release = None

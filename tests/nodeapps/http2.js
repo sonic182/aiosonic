@@ -23,6 +23,11 @@ function onRequest(req, res) {
       res.write('partial body', () => req.stream.close(constants.NGHTTP2_CANCEL));
     break;
 
+    case '/two-chunks':
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.write('first chunk ', () => res.end('last chunk'));
+    break;
+
     case '/reset':
       req.stream.close(constants.NGHTTP2_INTERNAL_ERROR);
     break;

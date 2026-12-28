@@ -266,12 +266,14 @@ async def test_get_image_stream_h2(http2_serv):
         assert res.http_version == "2"
         assert res.chunked is True
 
+        res.read_chunks()
         chunks = []
         async for chunk in res.read_chunks():
             assert isinstance(chunk, bytes)
             chunks.append(chunk)
 
         streamed = b"".join(chunks)
+        assert [chunk async for chunk in res.read_chunks()] == []
 
     with open("tests/sample.png", "rb") as f:
         expected = f.read()
@@ -805,18 +807,25 @@ async def test_h2_stream_reset_after_headers_interrupts_body(http2_serv: str) ->
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("abandon", ["timeout", "break"])
-async def test_h2_body_read_after_an_abandoned_one_raises(http2_serv: str, abandon: str) -> None:
+@pytest.mark.parametrize(
+    "abandon, path", [("timeout", "/never-ends"), ("break", "/never-ends"), ("break", "/two-chunks")]
+)
+async def test_h2_body_read_after_an_abandoned_one_raises(http2_serv: str, abandon: str, path: str) -> None:
     """Reading again an HTTP/2 body whose read was abandoned raises instead of waiting forever."""
     async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
-        response = await client.get(http2_serv + "/never-ends")
+        response = await client.get(http2_serv + path)
+        if path == "/two-chunks":
+            queued = response._h2_chunk_queue._queue
+            while None not in queued:
+                await asyncio.sleep(0.01)
+            assert len(queued) > 2
         if abandon == "timeout":
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(response.content(), 0.5)
         else:
             async for _ in response.read_chunks():
                 break
-        with pytest.raises(ConnectionDisconnected):
+        with pytest.raises(ConnectionDisconnected, match="interrupted"):
             await asyncio.wait_for(response.content(), 2)
 
 
