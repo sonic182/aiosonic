@@ -105,6 +105,15 @@ def _drop_stream_resets(data: bytes) -> bytes:
     return bytes(kept)
 
 
+def _declared_length(request_headers, response_headers) -> Optional[int]:
+    """Body size declared by a final response, or None when it does not tell where the body ends."""
+    response = dict(response_headers)
+    if dict(request_headers).get(":method", "").upper() == "HEAD" or response.get(b":status") in (b"204", b"304"):
+        return None
+    length = response.get(b"content-length")
+    return None if length is None else int(length)
+
+
 class _ChunkQueue(asyncio.Queue):
     """The unread body of a stream. Small chunks are merged, so that each one does not cost an object."""
 
@@ -580,6 +589,8 @@ class Http2Handler(object):
             return
 
         self._credit(event.flow_controlled_length - len(event.data), event.stream_id)
+        if req.get("body_left") is not None:
+            req["body_left"] -= len(event.data)
         if event.data:
             req["chunk_queue"].put_nowait(bytes(event.data))
             dlogger.debug(f"queued {len(event.data)} bytes for stream {event.stream_id}")
@@ -590,6 +601,7 @@ class Http2Handler(object):
             dlogger.debug("response for unknown stream %s", event.stream_id)
             return
 
+        req["body_left"] = _declared_length(req.get("headers", ()), event.headers)
         req["headers"] = event.headers
         if not req["future"].done():
             req["future"].set_result(None)
@@ -613,6 +625,8 @@ class Http2Handler(object):
         req["reset"] = True
         if not req["future"].done():
             req["future"].set_exception(ConnectionDisconnected())
+        elif event.error_code == h2.errors.ErrorCodes.NO_ERROR and req.get("body_left") == 0:
+            req["chunk_queue"].put_nowait(None)
         else:
             req["chunk_queue"].put_nowait(ConnectionDisconnected())
 

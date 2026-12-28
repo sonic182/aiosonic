@@ -1193,3 +1193,24 @@ async def test_h2_unsolicited_ping_ack_is_ignored():
             response = await _soon(client.get(f"{server.url}/bytes/10"))
             assert len(await _soon(response.content())) == 10
         assert server.connections == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("sent", [100, 99])
+async def test_h2_reset_without_error_ends_only_a_complete_body(sent):
+    async with H2Server(max_streams=1) as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            for _ in range(2):
+                response = await _soon(client.get(f"{server.url}/reset-after/{sent}"))
+                await asyncio.sleep(0.05)
+                if sent == 100:
+                    assert await _soon(response.content()) == b"a" * sent
+                else:
+                    with pytest.raises(ConnectionDisconnected):
+                        await _soon(response.content())
+            await _soon((await _soon(client.get(f"{server.url}/bytes/10"))).content())
+            connection = next(iter(client.connector.pools[":default"].connections.values()))
+            assert not connection.h2handler.requests
+        assert server.connections == 1
+        assert not server.resets
