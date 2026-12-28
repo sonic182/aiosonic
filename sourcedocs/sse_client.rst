@@ -55,7 +55,7 @@ Parameters and configuration
 The :meth:`aiosonic.SSEClient.connect` method accepts the same general parameters as the HTTP client, with
 additional SSE-specific options:
 
-- ``reconnect`` (bool): automatically reconnect when the server closes the stream. Default: ``True``.
+- ``reconnect`` (bool): automatically open a new connection when the stream ends or is cut. Default: ``True``.
 - ``retry_delay`` (int): milliseconds to wait between reconnect attempts. Default: ``3000`` (3 seconds).
 - ``keep_connection`` (bool): if ``True`` the underlying TCP connection will be kept open even after the
   SSE stream ends. This is experimental and may be unsafe with some servers.
@@ -79,9 +79,16 @@ Error handling and reconnection
 
 - An invalid initial HTTP status or content type raises :class:`aiosonic.exceptions.SSEConnectionError`
   immediately. Other initial connection failures retry when ``reconnect=True``.
-- While iterating, socket errors trigger retries when enabled; with reconnection disabled they raise
-  :class:`aiosonic.exceptions.SSEConnectionError`. Parse errors always raise
-  :class:`aiosonic.exceptions.SSEParsingError`.
+- While iterating with ``reconnect=True``, a stream that ends or is cut, and a failed attempt to connect again,
+  are followed after ``retry_delay`` by a new connection, for as long as the server is down. An unfinished event
+  is discarded. ``close()`` ends the iteration, also while it waits.
+- A request body that can not be sent again (an iterator, or a multipart file not given by path) is never repeated:
+  :class:`aiosonic.exceptions.SSEConnectionError` is raised where a new connection would be opened, also when the
+  first connection fails.
+- A reconnection answered with anything but a ``200`` ``text/event-stream`` response raises
+  :class:`aiosonic.exceptions.SSEConnectionError`.
+- With reconnection disabled, errors while iterating raise :class:`aiosonic.exceptions.SSEConnectionError`.
+  Parse errors always raise :class:`aiosonic.exceptions.SSEParsingError`.
 - When reconnecting, the client will include the last seen event id in the ``Last-Event-ID`` header, and
   deduplicate events by id and by the last yielded ``data`` to minimize duplicate deliveries.
 

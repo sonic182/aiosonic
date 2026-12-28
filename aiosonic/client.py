@@ -572,6 +572,8 @@ def _prepare_request_headers(
 
 def _handle_chunk(chunk: bytes, connection: Connection):
     """Handle chunk sending in transfer-encoding chunked."""
+    if chunk == b"":
+        return
     chunk_size = hex(len(chunk)).replace("0x", "") + CRLF
 
     if not connection.writer:

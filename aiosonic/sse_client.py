@@ -2,11 +2,12 @@ from __future__ import annotations
 import asyncio
 from json import dumps as json_dumps
 from ssl import SSLContext
-from typing import AsyncIterator, Dict, Optional, Set, Union
+from typing import AsyncIterator, Dict, NoReturn, Optional, Set, Union
 
-from aiosonic.client import HeadersType, HTTPClient, HttpHeaders
-from aiosonic.exceptions import SSEConnectionError, SSEParsingError
+from aiosonic.client import HeadersType, HTTPClient, HttpHeaders, _is_replayable
+from aiosonic.exceptions import SSEConnectionError, SSEParsingError, StreamConsumed
 from aiosonic.http_parser import validate_method
+from aiosonic.multipart import MultipartFile, MultipartForm
 
 # TYPES
 from aiosonic.sse_config import RequestConfig
@@ -27,6 +28,27 @@ async def _request_stream(client: HTTPClient, config: RequestConfig, headers: Di
     )
 
 
+def _can_send_again(config: RequestConfig) -> bool:
+    """Tell whether the body can be sent once more, which iterators and files not given by path can not."""
+    data = config.data
+    if config.method.upper() == "GET":
+        return True
+    if isinstance(data, MultipartForm):
+        values = [field[1] for field in data.fields]
+    elif (config.request_kwargs or {}).get("multipart") and isinstance(data, dict):
+        values = list(data.values())
+    else:
+        return _is_replayable(data)
+    return all(isinstance(v, str) or isinstance(v, MultipartFile) and v.file_path is not None for v in values)
+
+
+def _refuse_to_send_again(error: Optional[BaseException]) -> NoReturn:
+    """Raise the error of a connection that is not opened again because of its body."""
+    consumed = StreamConsumed("the request body can not be sent again")
+    consumed.__cause__ = error
+    raise SSEConnectionError(f"Can not connect again to SSE endpoint: {consumed}") from consumed
+
+
 class SSEConnection:
     """Manages an active SSE connection."""
 
@@ -38,14 +60,21 @@ class SSEConnection:
         self._headers = dict(config.headers) if config.headers else {}
         self._last_event_id: Optional[str] = None
         self._closed = False
+        self._closing = asyncio.Event()
         self._seen_ids: Set[str] = set()
         self._last_yielded_data: Optional[str] = None
 
     async def __aiter__(self) -> AsyncIterator[SSEEvent]:
         """Iterate over SSE events, handling reconnection when configured."""
-        buffer = b""
+        error: Optional[Exception] = None
         while not self._closed:
+            buffer = b""
             try:
+                if self._response is None:
+                    await self._reconnect(error)
+                    if self._closed:
+                        break
+                error = None
                 async for chunk in self._response.read_chunks():
                     buffer += chunk
                     while b"\n\n" in buffer:
@@ -69,24 +98,45 @@ class SSEConnection:
                                 continue
                         self._last_yielded_data = event.get("data")
                         yield event
-                if not self._config.reconnect:
-                    self._closed = True
-                    break
-                await asyncio.sleep(self._config.retry_delay / 1000)
-                if self._last_event_id:
-                    self._headers["Last-Event-ID"] = self._last_event_id
-                self._response = await _request_stream(self._client, self._config, self._headers)
-                if self._response.status_code != 200 or "text/event-stream" not in (
-                    self._response.headers.get("content-type", "")
-                ):
-                    raise SSEConnectionError(f"Failed to reconnect to SSE endpoint: {self._response.status_code}")
-                buffer = b""
-            except SSEParsingError:
+            except (SSEParsingError, SSEConnectionError):
                 raise
             except Exception as e:
                 if not self._config.reconnect:
                     raise SSEConnectionError(f"SSE connection error: {e}")
-                await asyncio.sleep(self._config.retry_delay / 1000)
+                error = e
+            if not self._config.reconnect:
+                self._closed = True
+                break
+            self._response = self._connection = None
+            await self._wait_retry_delay()
+
+    async def _wait_retry_delay(self):
+        """Wait before connecting again, ending early if the connection is closed."""
+        closing = asyncio.ensure_future(self._closing.wait())
+        try:
+            await asyncio.wait([closing], timeout=self._config.retry_delay / 1000)
+        finally:
+            closing.cancel()
+
+    async def _reconnect(self, error: Optional[Exception]):
+        """Open a new stream, discarding it if the connection was closed meanwhile.
+
+        Raises:
+            SSEConnectionError: If the body can not be sent again, or the answer is not a ``200`` event stream.
+        """
+        if not _can_send_again(self._config):
+            _refuse_to_send_again(error)
+        if self._last_event_id:
+            self._headers["Last-Event-ID"] = self._last_event_id
+        response = await _request_stream(self._client, self._config, self._headers)
+        if self._closed:
+            await response.aclose()
+            return
+        if response.status_code != 200 or "text/event-stream" not in response.headers.get("content-type", ""):
+            await response.aclose()
+            raise SSEConnectionError(f"Failed to reconnect to SSE endpoint: {response.status_code}")
+        self._response = response
+        self._connection = getattr(response, "_connection", None)
 
     def _parse_event(self, event_data: str) -> SSEEvent:
         """Parse a single SSE event.
@@ -129,6 +179,7 @@ class SSEConnection:
     async def close(self):
         """Close the connection."""
         self._closed = True
+        self._closing.set()
         if self._connection and not self._config.keep_connection:
             self._connection.close()
 
@@ -158,10 +209,11 @@ class _ConnectAwaitable:
         while True:
             try:
                 response = await _request_stream(self._client, self._config, self._config.headers)
-                if response.status_code != 200:
-                    raise SSEConnectionError(f"Failed to connect to SSE endpoint: {response.status_code}")
                 content_type = response.headers.get("content-type", "")
-                if "text/event-stream" not in content_type:
+                if response.status_code != 200 or "text/event-stream" not in content_type:
+                    await response.aclose()
+                    if response.status_code != 200:
+                        raise SSEConnectionError(f"Failed to connect to SSE endpoint: {response.status_code}")
                     raise SSEConnectionError("Endpoint did not return 'text/event-stream'")
                 conn = SSEConnection(response, self._client, self._config.with_headers_copy())
                 self._conn_obj = conn
@@ -171,6 +223,8 @@ class _ConnectAwaitable:
             except Exception as e:
                 if not self._config.reconnect:
                     raise SSEConnectionError(f"SSE connection failed: {e}")
+                if not _can_send_again(self._config):
+                    _refuse_to_send_again(e)
                 await asyncio.sleep(self._config.retry_delay / 1000)
 
     async def __aenter__(self):
