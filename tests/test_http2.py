@@ -789,6 +789,8 @@ async def test_h2_stream_reset_after_headers_interrupts_body(http2_serv: str) ->
     async with aiosonic.HTTPClient(http2=True, http2_config=config, verify_ssl=False) as client:
         response = await client.get(http2_serv + "/reset-body")
         assert response.status_code == 200
+        (connection,) = client.connector.pools[":default"].connections.values()
+        session = connection.h2handler
         chunks = response.read_chunks()
         assert await anext(chunks) == b"partial body"
         with pytest.raises(ConnectionDisconnected):
@@ -798,6 +800,24 @@ async def test_h2_stream_reset_after_headers_interrupts_body(http2_serv: str) ->
 
         after = await client.get(http2_serv)
         assert await after.content() == b"Hello World"
+        assert connection.h2handler is session
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("abandon", ["timeout", "break"])
+async def test_h2_body_read_after_an_abandoned_one_raises(http2_serv: str, abandon: str) -> None:
+    """Reading again an HTTP/2 body whose read was abandoned raises instead of waiting forever."""
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+        response = await client.get(http2_serv + "/never-ends")
+        if abandon == "timeout":
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(response.content(), 0.5)
+        else:
+            async for _ in response.read_chunks():
+                break
+        with pytest.raises(ConnectionDisconnected):
+            await asyncio.wait_for(response.content(), 2)
 
 
 @pytest.mark.asyncio

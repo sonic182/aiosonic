@@ -128,7 +128,7 @@ class HttpResponse:
         self.method = ""
         self._remaining: Optional[int] = None
         self.max_decompressed_size = DEFAULT_MAX_DECOMPRESSED_SIZE
-        self._h2_body_failed = False
+        self._h2_body_interrupted = False
         self._h2_chunk_queue = None
         self._h2_sem_release = None
         self._h2_flow_cb = None
@@ -303,7 +303,7 @@ class HttpResponse:
 
     async def read_chunks(self) -> AsyncIterator[bytes]:
         """Read the body in chunks, as they come from the server (compressed bodies are not decompressed)."""
-        if self._h2_body_failed:
+        if self._h2_body_interrupted:
             raise ConnectionDisconnected()
         queue = self._h2_chunk_queue
         if queue is not None:
@@ -313,7 +313,6 @@ class HttpResponse:
                     if chunk is None:
                         break
                     if isinstance(chunk, BaseException):
-                        self._h2_body_failed = True
                         raise chunk
                     if self._h2_flow_cb:
                         self._h2_flow_cb(len(chunk))
@@ -321,6 +320,9 @@ class HttpResponse:
                 self.chunks_readed = True
             finally:
                 chunk = None
+                self._h2_body_interrupted = not self.chunks_readed
+                if self._h2_body_interrupted:
+                    queue.put_nowait(ConnectionDisconnected())
                 if self._h2_sem_release:
                     self._h2_sem_release()
                     self._h2_sem_release = None
