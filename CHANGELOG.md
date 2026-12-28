@@ -7,6 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A pooled connection that reaches `PoolConfig.max_conn_requests` (1000 by default) is replaced by a new one that is reused in turn. Before, the request count was not reset, so from then on every request on it opened a new TCP connection, and a new TLS session with https. A connection that serves one request at a time is now replaced after exactly that many requests, not one more ([#671](https://github.com/sonic182/aiosonic/issues/671)).
 - With `follow=True`, a redirect without a `Location` or with an empty one returns its response and body. Previously the client repeated the original request, including POST, until it raised `MaxRedirects`.
 
 ## [1.5.0] 2026-12-11
