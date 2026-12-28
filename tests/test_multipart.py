@@ -1,8 +1,9 @@
 import asyncio
+import gc
 from contextlib import aclosing
 from io import BytesIO
 from pathlib import Path
-from typing import AsyncGenerator, AsyncIterator
+from typing import AsyncGenerator, AsyncIterator, Dict
 
 import pytest
 from pytest_mock import MockerFixture
@@ -39,14 +40,16 @@ async def test_multipartform_separates_file_content_from_boundary():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form_body", [True, False])
 @pytest.mark.parametrize("read_data", [True, False])
-async def test_interrupted_multipart_file(form_body: bool, read_data: bool) -> None:
+async def test_interrupted_multipart_file(form_body: bool, read_data: bool, tmp_path: Path) -> None:
     """The two readers open path-backed files at different points in the body."""
-    path = Path("tests/files/bar.txt")
+    path = tmp_path / "bar.txt"
+    path.write_bytes(b"bar")
     part = MultipartFile(str(path))
+    headers: Dict[str, str] = {}
 
     async def build() -> AsyncIterator[bytes]:
         if not form_body:
-            return await _send_multipart({"file": part}, "boundary", {})
+            return await _send_multipart({"file": part}, "boundary", headers)
         form = MultipartForm()
         form.add_field("file", part)
         return form.get_buffer()
@@ -63,8 +66,12 @@ async def test_interrupted_multipart_file(form_body: bool, read_data: bool) -> N
         handle = part._file_obj
     assert (handle is None) is (form_body and not read_data)
     assert handle is None or handle.closed
+    path.write_bytes(b"a longer file")
     async with aclosing(await build()) as retry:
-        assert path.read_bytes() in b"".join([chunk async for chunk in retry])
+        sent = b"".join([chunk async for chunk in retry])
+    assert path.read_bytes() in sent
+    if not form_body:
+        assert int(headers["Content-Length"]) == len(sent)
 
 
 @pytest.mark.asyncio
@@ -139,6 +146,8 @@ async def test_multipart_cancel_waits_for_worker_before_closing(mocker: MockerFi
         pending.set_result(b"bar")
     await asyncio.sleep(0)
     assert first.closed
+    pending = task = None
+    gc.collect()
     reported.assert_not_called()
 
 

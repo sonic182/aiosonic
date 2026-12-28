@@ -112,6 +112,7 @@ async def _file_chunks(
         if owned:
             if isinstance(part, MultipartFile):
                 part._file_obj = None
+                part._size = None
             if pending is not None and not pending.done():
                 pending.add_done_callback(partial(_close_interrupted, file_obj))
             else:
