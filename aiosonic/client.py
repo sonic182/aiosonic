@@ -807,6 +807,12 @@ class _Lease:
             await self.connection.__aexit__(*exc_info)
 
 
+def _unmark_before_send(exc: Exception) -> None:
+    """Drop the mark of another request, made by application code, from an error raised after connecting."""
+    if getattr(exc, "before_send", False):
+        setattr(exc, "before_send", False)
+
+
 async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Optional[Proxy]) -> HttpResponse:
     """Acquire a connection and exchange the request over it.
 
@@ -815,7 +821,12 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
     timeouts = spec.timeouts or connector.timeouts
     url_connect, connect_ssl, proxy_target = _connect_target(spec.url, proxy, spec.ssl)
     args = url_connect, spec.verify, connect_ssl, timeouts, spec.http2
-    async with _Lease(await connector.acquire(*args, proxy_target=proxy_target)) as lease:
+    try:
+        acquired = await connector.acquire(*args, proxy_target=proxy_target)
+    except Exception as exc:
+        setattr(exc, "before_send", True)
+        raise
+    async with _Lease(acquired) as lease:
         connection = lease.connection
         reused = connection.reused
         try:
@@ -824,6 +835,9 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
             if not lease.stale:
                 connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
+        except Exception as exc:
+            _unmark_before_send(exc)
+            raise
         finally:
             if spec.boundary and isasyncgen(spec.body):
                 await spec.body.aclose()
@@ -1265,7 +1279,7 @@ class HTTPClient:
         ``multipart`` bodies, files included. A ``multipart`` dict is built again, rewinding the file objects given
         in it, which are closed when the request ends.
         :class:`aiosonic.exceptions.StreamConsumed` is raised if the body is an iterator, or if one of those file
-        objects is not seekable.
+        objects is not seekable. A ``307``/``308`` from https to http sends that body, files included, unencrypted.
         """
         http_parser.validate_method(method)
         follow = follow if follow is not None else self.follow
@@ -1403,10 +1417,14 @@ class HTTPClient:
             await response.aclose()
 
     async def _run_hooks(self, name: str, *args):
-        for hook in self.event_hooks[name]:
-            result = hook(*args)
-            if isawaitable(result):
-                await result
+        try:
+            for hook in self.event_hooks[name]:
+                result = hook(*args)
+                if isawaitable(result):
+                    await result
+        except Exception as exc:
+            _unmark_before_send(exc)
+            raise
 
     async def aclose(self):
         """Close the connections of the connector.

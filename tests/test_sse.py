@@ -268,7 +268,11 @@ async def _answering_server(*answers: bytes) -> AsyncIterator[Tuple[str, List[by
     async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         request = await reader.readuntil(b"\r\n\r\n")
         if b"chunked" in request:
-            request += await reader.readuntil(b"0\r\n\r\n")
+            try:
+                request += await reader.readuntil(b"0\r\n\r\n")
+            except asyncio.IncompleteReadError:
+                writer.close()
+                return
         requests.append(request)
         writer.write(answers[len(requests) - 1])
         await writer.drain()
@@ -372,7 +376,8 @@ async def test_sse_close_ends_the_wait_to_reconnect() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocker) -> None:
+@pytest.mark.parametrize("failure", [ConnectionRefusedError, asyncio.TimeoutError])
+async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocker, failure) -> None:
     async def body() -> AsyncIterator[bytes]:
         yield b"payload"
 
@@ -382,7 +387,7 @@ async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocke
     async def refuse_once(**kwargs):
         attempts.append(kwargs)
         if len(attempts) == 1:
-            raise ConnectionRefusedError()
+            raise failure()
         return await open_connection(**kwargs)
 
     mocker.patch("aiosonic.connection.open_connection", refuse_once)
@@ -401,21 +406,61 @@ async def test_sse_does_not_send_a_post_again(ending) -> None:
     stream = _stream(b"data: one\n\n", b"0\r\n\r\n" if ending == "clean" else b"")
     async with _answering_server(b"" if ending == "no_answer" else stream, stream) as (url, requests):
         events = []
+        opened: List[SSEConnection] = []
 
         async def consume() -> None:
-            conn = await SSEClient().connect(url, method="POST", json={"buy": 1}, retry_delay=20)
-            async for event in conn:
+            if not opened:
+                opened.append(await SSEClient().connect(url, method="POST", json={"buy": 1}, retry_delay=20))
+            async for event in opened[0]:
                 events.append(event["data"])
 
         if ending == "clean":
+            await asyncio.wait_for(consume(), 3)
             await asyncio.wait_for(consume(), 3)
         else:
             with pytest.raises(SSEConnectionError) as error:
                 await asyncio.wait_for(consume(), 3)
             assert error.value.__cause__ is not None
+        if ending == "cut":
+            for _ in range(2):
+                with pytest.raises(SSEConnectionError):
+                    await asyncio.wait_for(consume(), 3)
 
     assert events == ([] if ending == "no_answer" else ["one"])
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("asking", ["request_body", "response_hook"])
+async def test_sse_does_not_send_a_post_again_when_another_request_it_runs_is_refused(mocker, asking) -> None:
+    open_connection = connection.open_connection
+    ports = []
+
+    async def refuse_port_1(**kwargs):
+        ports.append(kwargs["port"])
+        if kwargs["port"] == 1:
+            raise ConnectionRefusedError()
+        return await open_connection(**kwargs)
+
+    async def ask_elsewhere(*_) -> None:
+        await HTTPClient().get("http://127.0.0.1:1")
+
+    async def body() -> AsyncIterator[bytes]:
+        await ask_elsewhere()
+        yield b"payload"
+
+    mocker.patch("aiosonic.connection.open_connection", refuse_port_1)
+    hooks = {"response": [ask_elsewhere]} if asking == "response_hook" else {}
+    data = body() if asking == "request_body" else b"payload"
+    async with _answering_server(_stream(b"data: one\n\n"), _stream(b"data: one\n\n")) as (url, _):
+        async with HTTPClient(event_hooks=hooks) as client:
+            connect = SSEClient(client).connect(url, method="POST", data=data, retry_delay=20)
+            with pytest.raises(SSEConnectionError) as error:
+                await asyncio.wait_for(connect, 3)
+
+    assert isinstance(error.value.__cause__, ConnectionRefusedError)
+    assert len([port for port in ports if port != 1]) == 1
 
 
 @pytest.mark.asyncio

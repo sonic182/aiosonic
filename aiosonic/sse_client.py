@@ -5,13 +5,7 @@ from ssl import SSLContext
 from typing import AsyncIterator, Dict, NoReturn, Optional, Set, Union
 
 from aiosonic.client import _IDEMPOTENT_METHODS, HeadersType, HTTPClient, HttpHeaders, _is_replayable
-from aiosonic.exceptions import (
-    ConnectionPoolAcquireTimeout,
-    ConnectTimeout,
-    SSEConnectionError,
-    SSEParsingError,
-    StreamConsumed,
-)
+from aiosonic.exceptions import SSEConnectionError, SSEParsingError, StreamConsumed
 from aiosonic.http_parser import _BAD_VALUE_RE, validate_method
 from aiosonic.multipart import MultipartFile, MultipartForm
 
@@ -60,8 +54,7 @@ def _failed_before_sending(config: RequestConfig, error: Exception) -> bool:
     """
     if (config.request_kwargs or {}).get("follow") or isinstance(config.data, MultipartForm):
         return False
-    never_made = isinstance(error, (ConnectTimeout, ConnectionPoolAcquireTimeout))
-    return never_made or getattr(error, "before_send", False)
+    return getattr(error, "before_send", False)
 
 
 def _refuse_to_send_again(error: Optional[BaseException]) -> NoReturn:
@@ -83,11 +76,18 @@ class SSEConnection:
         self._last_event_id: Optional[str] = None
         self._closed = False
         self._closing = asyncio.Event()
+        self._failure: Optional[str] = None
         self._seen_ids: Set[str] = set()
         self._last_yielded_data: Optional[str] = None
 
     async def __aiter__(self) -> AsyncIterator[SSEEvent]:
-        """Iterate over SSE events, handling reconnection when configured."""
+        """Iterate over SSE events, handling reconnection when configured.
+
+        Raises:
+            SSEConnectionError: If the stream fails and no new one is opened for it, now or in an earlier iteration.
+        """
+        if self._failure is not None:
+            raise SSEConnectionError(self._failure)
         error: Optional[Exception] = None
         while not self._closed:
             buffer = b""
@@ -123,11 +123,10 @@ class SSEConnection:
             except (SSEParsingError, SSEConnectionError):
                 raise
             except Exception as e:
-                if not self._config.reconnect:
-                    raise SSEConnectionError(f"SSE connection error: {e}")
-                if not (self._closed or _is_safe_to_repeat(self._config)):
+                if not (self._config.reconnect and (self._closed or _is_safe_to_repeat(self._config))):
                     self._response = self._connection = None
-                    raise SSEConnectionError(f"SSE connection error: {e}") from e
+                    self._failure = f"SSE connection error: {e}"
+                    raise SSEConnectionError(self._failure) from e
                 error = e
             if not self._config.reconnect:
                 self._closed = True
