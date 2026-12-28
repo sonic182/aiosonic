@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import os
 import platform
 import ssl
 import sys
@@ -887,6 +888,23 @@ async def _soon(awaitable):
     return await asyncio.wait_for(awaitable, 5)
 
 
+async def _until(condition):
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0.01)
+
+    await _soon(poll())
+
+
+def _aiosonic_tasks():
+    package = os.path.dirname(aiosonic.__file__)
+    return [
+        task
+        for task in asyncio.all_tasks()
+        if getattr(getattr(task.get_coro(), "cr_code", None), "co_filename", "").startswith(package)
+    ]
+
+
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_h2_responses_read_late_or_never_leave_the_connection_usable():
@@ -894,13 +912,18 @@ async def test_h2_responses_read_late_or_never_leave_the_connection_usable():
     config = Http2Config(initial_window_size=16384)
     async with H2Server(max_streams=1) as server:
         async with aiosonic.HTTPClient(http2=True, verify_ssl=False, http2_config=config) as client:
+
+            def ended():
+                connection = next(iter(client.connector.pools[":default"].connections.values()))
+                return not connection.h2conn.open_outbound_streams
+
             for _ in range(8):
                 late = await _soon(client.get(f"{server.url}/bytes/16000"))
-                await asyncio.sleep(0.01)
+                await _until(ended)
                 assert len(await _soon(late.content())) == 16000
 
                 unread = await _soon(client.get(f"{server.url}/bytes/16000"))
-                await asyncio.sleep(0.01)
+                await _until(ended)
                 await unread.aclose()
 
                 unfinished = await _soon(client.get(f"{server.url}/bytes/100000"))
@@ -986,15 +1009,11 @@ async def test_h2_cleanup_closes_detached_connections(uploading):
         await _soon(client.get(f"{server.url}/bytes/10"))
         assert server.connections == 2 and server.open_connections() == 2
         assert "/hold-headers" not in server.paths
+        assert _aiosonic_tasks()
 
         await client.aclose()
 
         for pending in (*uploads, queued, response.content()):
             with pytest.raises(ConnectionDisconnected):
                 await _soon(pending)
-        for _ in range(100):
-            if not server.open_connections():
-                break
-            await asyncio.sleep(0.01)
-        assert server.open_connections() == 0
-        assert {task for task in asyncio.all_tasks() if task is not asyncio.current_task()} <= server.tasks
+        await _until(lambda: not server.open_connections() and not _aiosonic_tasks())
