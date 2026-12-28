@@ -2,6 +2,7 @@
 
 import asyncio
 import ssl
+from contextlib import suppress
 from typing import Callable, List, Optional, Tuple
 
 import h2.config
@@ -115,9 +116,13 @@ class H2Server:
             self._track()
             writer.transport.pause_reading()
             pings = PingFrame(0, b"flooding").serialize() * 1000
-            while not writer.is_closing():
-                writer.write(pings)
-                await writer.drain()
+            with suppress(ConnectionError, ssl.SSLError):
+                for _ in range(200):
+                    if writer.is_closing():
+                        break
+                    writer.write(pings)
+                    await writer.drain()
+                    await asyncio.sleep(0)  # the 3.10 drain() does not yield once the peer is gone
 
         def on_request(stream_id: int, path: str) -> None:
             self.paths.append(path)
