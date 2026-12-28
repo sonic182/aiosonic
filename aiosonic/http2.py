@@ -1,16 +1,23 @@
 from __future__ import annotations
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional, Union
+from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional, Set, Union
 
+import h2.errors
 import h2.events
+import h2.exceptions
 import h2.settings
 
-from aiosonic.exceptions import ConnectionDisconnected, MissingEvent
+from aiosonic.exceptions import ConnectionDisconnected, HttpParsingError, MissingEvent
 from aiosonic.types import ParsedBodyType
 from aiosonic.utils import get_debug_logger
 
 dlogger = get_debug_logger()
+
+_RST_STREAM_FRAME_TYPE = 3
+_MAX_UNSENT_REPLIES = 1024 * 1024
+_MERGED_CHUNK_SIZE = 16 * 1024
 
 
 @dataclass(frozen=True, eq=True)
@@ -18,6 +25,9 @@ class Http2Config:
     """Configuration options for HTTP/2 connections.
 
     This class is immutable and hashable, allowing it to be used as a dictionary key.
+
+    Unread response bodies are held in memory, up to about ``max_streams * initial_window_size`` per connection
+    (400 MiB with the defaults). Lower either of them to lower that bound.
     """
 
     initial_window_size: int = field(
@@ -79,13 +89,44 @@ def _resolve_body(request: dict) -> Union[bytes, AsyncIterator[bytes], Iterator[
     return _normalize_body(body if body is not None else request.get("body"))
 
 
+def _drop_stream_resets(data: bytes) -> bytes:
+    """Drop from serialized frames the STREAM_CLOSED resets of our own (odd) streams."""
+    kept = bytearray()
+    start = 0
+    while start < len(data):
+        end = start + 9 + int.from_bytes(data[start : start + 3], "big")
+        is_reset = data[start + 3] == _RST_STREAM_FRAME_TYPE and data[start + 8] & 1
+        if not is_reset or int.from_bytes(data[start + 9 : end], "big") != h2.errors.ErrorCodes.STREAM_CLOSED:
+            kept += data[start:end]
+        start = end
+    return bytes(kept)
+
+
+class _ChunkQueue(asyncio.Queue):
+    """The unread body of a stream. Small chunks are merged, so that each one does not cost an object."""
+
+    def _put(self, item) -> None:
+        tail = self._queue[-1] if self._queue else None
+        mergeable = isinstance(item, bytes) and isinstance(tail, (bytes, bytearray))
+        if mergeable and len(tail) + len(item) <= _MERGED_CHUNK_SIZE:
+            if isinstance(tail, bytes):
+                tail = self._queue[-1] = bytearray(tail)
+            tail += item
+        else:
+            self._queue.append(item)
+
+    def _get(self):
+        item = self._queue.popleft()
+        return bytes(item) if isinstance(item, bytearray) else item
+
+
 def _build_response(res: dict, queue, sem_release, flow_cb) -> aiosonic.HttpResponse:
     from aiosonic import HttpResponse
 
     response = HttpResponse()
     for key, val in res.get("headers", []):
-        k = key.decode() if isinstance(key, (bytes, bytearray)) else key
-        v = val.decode() if isinstance(val, (bytes, bytearray)) else val
+        k = key.decode(errors="replace") if isinstance(key, (bytes, bytearray)) else key
+        v = val.decode(errors="replace") if isinstance(val, (bytes, bytearray)) else val
         if k == ":status":
             response.response_initial = {"version": "2", "code": v}
         else:
@@ -106,10 +147,20 @@ class Http2Handler(object):
     stream lifetime.
     """
 
+    detached = False
+    _closing = False
+    _waiting = 0
+    _received = 0
+    _unsent_replies = 0
+    _written = 0
+    _reply_mark = 0
+    _registry: Optional[Set[Http2Handler]] = None
+
     def __init__(self, connection: Connection, http2_config: Optional[Http2Config] = None):
         assert connection
         self.connection = connection
-        h2conn = connection.h2conn
+        self._reader, self._writer = connection.reader, connection.writer
+        self._h2conn = h2conn = connection.h2conn
         assert h2conn
         self.http2_config = http2_config or Http2Config()
 
@@ -121,11 +172,12 @@ class Http2Handler(object):
         h2conn.increment_flow_control_window(self.http2_config.initial_window_size)
 
         self.requests: Dict[int, dict] = {}
+        self._released: List[int] = []
 
-        self._window_updated = asyncio.Event()
+        self._state_changed = asyncio.Event()
+        self._opening = asyncio.Lock()
         self._max_streams = self.http2_config.max_streams
         self._stream_sem = asyncio.Semaphore(self._max_streams)
-        self._closing = False
 
         self.writer.write(h2conn.data_to_send())
         try:
@@ -173,7 +225,7 @@ class Http2Handler(object):
 
     def _register_stream(self, stream_id: int, headers, body: Union[bytes, AsyncIterator, Iterator]) -> asyncio.Future:
         headers_future = self.loop.create_future()
-        chunk_queue: asyncio.Queue = asyncio.Queue()
+        chunk_queue: asyncio.Queue = _ChunkQueue()
         self.requests[stream_id] = {
             "request_body": body,
             "headers": headers,
@@ -198,49 +250,132 @@ class Http2Handler(object):
         normalized_body = _normalize_body(body)
         headers_param = headers.items() if isinstance(headers, dict) else headers
 
-        await self._stream_sem.acquire()
+        self._waiting += 1
+        try:
+            await self._acquire_stream()
+        except BaseException:
+            self._waiting -= 1
+            self._close_if_drained()
+            raise
+        self._waiting -= 1
+
+        self._reset_released()
         stream_id = self.h2conn.get_next_available_stream_id()
         headers_future = self._register_stream(stream_id, headers_param, normalized_body)
 
         try:
-            await self._send_stream(stream_id)
-        except Exception:
             try:
-                self.requests[stream_id]["send_scheduled"] = False
-            except Exception:
-                pass
-
-        try:
+                await self._send_stream(stream_id)
+            except ConnectionDisconnected:
+                if not headers_future.done():
+                    raise
+            except h2.exceptions.ProtocolError as exc:
+                if not headers_future.done():
+                    raise HttpParsingError(f"invalid HTTP/2 request: {exc}") from exc
+            self._close_if_drained()
             await headers_future
-        except Exception:
-            self.requests.pop(stream_id, None)
+
+            req = self.requests.get(stream_id, {})
+            chunk_queue = req.get("chunk_queue", asyncio.Queue())
+            sem_release = self._make_sem_release(stream_id)
+            flow_cb = self._make_flow_cb(stream_id)
+            return _build_response(req, chunk_queue, sem_release, flow_cb)
+        except BaseException:
+            self._release_stream(stream_id)
+            raise
+
+    async def _acquire_stream(self) -> None:
+        """Take one of our stream slots, then wait until the server allows one more open stream."""
+        await self._stream_sem.acquire()
+        try:
+            async with self._opening:
+                while not self._closing and (
+                    self.h2conn.open_outbound_streams >= self.h2conn.remote_settings.max_concurrent_streams
+                ):
+                    self._state_changed.clear()
+                    await self._state_changed.wait()
+            if self._closing:
+                raise ConnectionDisconnected()
+        except BaseException:
             self._stream_sem.release()
             raise
 
-        req = self.requests.get(stream_id, {})
-        chunk_queue = req.get("chunk_queue", asyncio.Queue())
-        sem_release = self._make_sem_release(stream_id)
-        flow_cb = self._make_flow_cb(stream_id)
-        return _build_response(req, chunk_queue, sem_release, flow_cb)
-
     def _make_sem_release(self, stream_id: int):
         def release():
-            self._stream_sem.release()
-            self.requests.pop(stream_id, None)
+            self._release_stream(stream_id)
 
         return release
 
+    def _release_stream(self, stream_id: int) -> None:
+        self.requests.pop(stream_id, None)
+        stream = self.h2conn.streams.get(stream_id)
+        if self.detached or (stream is not None and not stream.closed):
+            self._released.append(stream_id)
+            with suppress(RuntimeError):
+                self.loop.call_soon_threadsafe(self._finish_released)
+        self._stream_sem.release()
+
+    def _reset_released(self) -> None:
+        while self._released:
+            stream_id = self._released.pop()
+            stream = self.h2conn.streams.get(stream_id)
+            if stream is not None and not stream.closed:
+                with suppress(h2.exceptions.ProtocolError):
+                    self.h2conn.reset_stream(stream_id, h2.errors.ErrorCodes.CANCEL)
+        self._flush()
+
+    def _finish_released(self) -> None:
+        self._reset_released()
+        self._close_if_drained()
+
     def _make_flow_cb(self, stream_id: int):
+        consumed = 0
+
         def flow_cb(length: int):
-            try:
-                h2conn = self.h2conn
-                h2conn.increment_flow_control_window(length, stream_id)
-                h2conn.increment_flow_control_window(length)
-                self.loop.create_task(self.check_to_write())
-            except Exception:
-                pass
+            nonlocal consumed
+            consumed += length
+            if consumed >= self._window_update_size():
+                self._credit(consumed, stream_id)
+                self._flush()
+                consumed = 0
 
         return flow_cb
+
+    def _window_update_size(self) -> int:
+        return self.http2_config.initial_window_size // 4
+
+    def _credit(self, length: int, stream_id: Optional[int] = None) -> None:
+        if length:
+            with suppress(h2.exceptions.ProtocolError, KeyError):
+                self.h2conn.increment_flow_control_window(length, stream_id)
+
+    def _flush(self, replying: bool = False) -> None:
+        self._state_changed.set()
+        data = self.h2conn.data_to_send()
+        if not data or self.writer.is_closing():
+            return
+        if replying:
+            data = _drop_stream_resets(data)
+            if not self._count_unsent_reply(len(data)):
+                return
+        self._written += len(data)
+        self.writer.write(data)
+
+    def _count_unsent_reply(self, size: int) -> bool:
+        """Count the reply bytes written since the oldest counted one left the write buffer.
+
+        Returns:
+            bool: False if the transport is lost, which Python 3.10 reports with an AttributeError.
+        """
+        try:
+            pending = self.writer.transport.get_write_buffer_size()
+        except AttributeError:
+            return False
+        if self._written - pending >= self._reply_mark:
+            self._unsent_replies = 0
+            self._reply_mark = self._written + size
+        self._unsent_replies += size
+        return True
 
     async def _send_stream(self, stream_id: int) -> None:
         request = self.requests.get(stream_id)
@@ -320,14 +455,19 @@ class Http2Handler(object):
         await self._send_bytes(stream_id, b"".join(chunks))
 
     async def _wait_for_window(self, stream_id: int) -> None:
-        while self.h2conn.local_flow_control_window(stream_id) <= 0:
-            self._window_updated.clear()
-            await self._window_updated.wait()
+        while not self._closing and not self.requests.get(stream_id, {}).get("reset"):
+            if self.h2conn.local_flow_control_window(stream_id) > 0:
+                return
+            self._state_changed.clear()
+            await self._state_changed.wait()
+        raise ConnectionDisconnected()
 
     async def check_to_write(self) -> None:
         data_to_send = self.h2conn.data_to_send()
         if data_to_send:
+            self._state_changed.set()
             dlogger.debug(("writing data", data_to_send))
+            self._written += len(data_to_send)
             self.writer.write(data_to_send)
             try:
                 await self.writer.drain()
@@ -337,14 +477,19 @@ class Http2Handler(object):
     async def reader_t(self) -> None:
         if not hasattr(self, "loop"):
             self.loop = asyncio.get_event_loop()
-        if not hasattr(self, "_window_updated"):
-            self._window_updated = asyncio.Event()
+        if not hasattr(self, "_state_changed"):
+            self._state_changed = asyncio.Event()
         if not hasattr(self, "requests"):
             self.requests = {}
         try:
             await self._read_events()
         finally:
+            self._mark_closing()
             self._fail_all_pending(ConnectionDisconnected())
+            writer = getattr(self, "_writer", None)
+            if writer is not None and not writer.is_closing():
+                writer.transport.abort()
+            self._close_if_drained()
 
     async def _read_events(self) -> None:
         read_size = 16 * 1024
@@ -352,7 +497,7 @@ class Http2Handler(object):
         while True:
             try:
                 data = await self.reader.read(read_size)
-            except asyncio.CancelledError:
+            except (asyncio.CancelledError, OSError):
                 break
 
             if not data:
@@ -373,8 +518,13 @@ class Http2Handler(object):
                 except Exception:
                     dlogger.debug("--- Some Exception!", exc_info=True)
                     raise
-                else:
-                    await self.check_to_write()
+            self._flush(replying=True)
+            if self._unsent_replies > _MAX_UNSENT_REPLIES:
+                dlogger.debug("closing a connection whose peer does not read our replies")
+                self._on_disconnect()
+                self.writer.transport.abort()
+                break
+            self._close_if_drained()
 
     async def handle_events(self, events: List) -> None:
         for event in events:
@@ -396,9 +546,7 @@ class Http2Handler(object):
                 self._on_trailers_received(event)
             elif isinstance(event, IGNORED_EVENTS):
                 dlogger.debug("ignoring http2 event %s", event.__class__.__name__)
-            elif isinstance(event, h2.events.RemoteSettingsChanged):
-                self._on_remote_settings_changed(event)
-            elif isinstance(event, h2.events.PingReceived):
+            elif isinstance(event, (h2.events.RemoteSettingsChanged, h2.events.PingReceived)):
                 pass
             else:
                 raise MissingEvent(f"another event {event.__class__.__name__}")
@@ -413,11 +561,16 @@ class Http2Handler(object):
         req["chunk_queue"].put_nowait(None)
 
     def _on_data_received(self, event: h2.events.DataReceived) -> None:
+        self._received += event.flow_controlled_length
+        if self._received >= self._window_update_size():
+            self._credit(self._received)
+            self._received = 0
         req = self.requests.get(event.stream_id)
         if not req:
             dlogger.debug("data for unknown stream %s", event.stream_id)
             return
 
+        self._credit(event.flow_controlled_length - len(event.data), event.stream_id)
         if event.data:
             req["chunk_queue"].put_nowait(bytes(event.data))
             dlogger.debug(f"queued {len(event.data)} bytes for stream {event.stream_id}")
@@ -442,23 +595,25 @@ class Http2Handler(object):
                     req["send_scheduled"] = False
 
     def _on_window_updated(self) -> None:
-        self._window_updated.set()
+        self._state_changed.set()
 
     def _on_stream_reset(self, event: h2.events.StreamReset) -> None:
         req = self.requests.get(event.stream_id)
         if not req:
             return
+        req["reset"] = True
         if not req["future"].done():
             req["future"].set_exception(ConnectionDisconnected())
         else:
             req["chunk_queue"].put_nowait(ConnectionDisconnected())
 
     def _on_disconnect(self) -> None:
-        self._closing = True
-        try:
-            self.connection.keep = False
-        except Exception:
-            pass
+        self._mark_closing()
+        if not self.detached:
+            try:
+                self.connection.keep = False
+            except Exception:
+                pass
         self._fail_all_pending(ConnectionDisconnected())
 
     def _on_trailers_received(self, event: h2.events.TrailersReceived) -> None:
@@ -469,20 +624,54 @@ class Http2Handler(object):
             except Exception:
                 pass
 
-    def _on_remote_settings_changed(self, event: h2.events.RemoteSettingsChanged) -> None:
-        new_max = event.changed_settings.get(h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS)
-        if new_max is not None:
-            new_limit = int(new_max.new_value)
-            if new_limit != self._max_streams:
-                inflight = self._max_streams - self._stream_sem._value
-                self._max_streams = new_limit
-                self._stream_sem._value = max(0, new_limit - inflight)
+    def _mark_closing(self) -> None:
+        self._closing = True
+        if hasattr(self, "_state_changed"):
+            self._state_changed.set()
+        if self._waiting:
+            self._stream_sem.release()
+
+    def _is_busy(self) -> bool:
+        return not self._closing and bool(self._waiting or self.h2conn.open_outbound_streams)
+
+    def detach(self, registry: Set[Http2Handler]) -> bool:
+        """Keep the socket for the streams still open on it, and close it when the last one ends.
+
+        Args:
+            registry (Set[Http2Handler]): Where the handler stays until its socket is closed.
+
+        Returns:
+            bool: False, doing nothing, when no stream needs the socket.
+        """
+        if self.writer.is_closing() or not self._is_busy():
+            return False
+        self.detached = True
+        self._registry = registry
+        registry.add(self)
+        return True
+
+    def close(self, abort: bool = True) -> None:
+        """Close the socket of a detached handler, failing the streams still open on it."""
+        if self._registry is None:
+            return
+        self._registry.discard(self)
+        self._registry = None
+        if abort:
+            self.writer.transport.abort()
+        else:
+            self.writer.close()
+        self.cleanup()
+
+    def _close_if_drained(self) -> None:
+        if self._registry is not None and not self._is_busy():
+            self.close(abort=False)
 
     def cleanup(self) -> None:
         try:
             self.reader_task.cancel()
         except Exception:
             pass
+        self._mark_closing()
         self._fail_all_pending(ConnectionDisconnected())
         try:
             self.loop.create_task(self._wait_reader_cancel())

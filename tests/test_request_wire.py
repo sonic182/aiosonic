@@ -4,7 +4,7 @@ import asyncio
 import gc
 import platform
 import weakref
-from typing import Optional, Union
+from typing import AsyncIterator, Optional, Union
 
 import pytest
 
@@ -537,3 +537,36 @@ async def test_body_buffer_reused_after_early_response_is_not_sent() -> None:
             sent = await asyncio.wait_for(received, 20)
 
     assert sent.count(b"b") == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_empty_items_of_an_iterator_body_do_not_end_it(asynchronous: bool) -> None:
+    items = [b"", b"a", bytearray(), b"bc", b""]
+    body = b"1\r\na\r\n2\r\nbc\r\n0\r\n\r\n"
+    received = []
+
+    async def receive(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            for size in (len(body), 0):
+                received.append(await reader.readuntil(b"\r\n\r\n"))
+                received.append(await reader.readexactly(size))
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                await writer.drain()
+        finally:
+            writer.close()
+
+    async def stream() -> AsyncIterator[bytes]:
+        for item in items:
+            yield item
+
+    server = await asyncio.start_server(receive, "127.0.0.1", 0)
+    async with server:
+        url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+        async with HTTPClient() as client:
+            await client.post(url, data=stream() if asynchronous else iter(items))
+            await client.get(url + "/next")
+
+    assert received[1] == body
+    assert received[2].startswith(b"GET /next ")

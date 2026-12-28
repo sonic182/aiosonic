@@ -112,7 +112,11 @@ class ResponseNotRead(AiosonicError):
 
 
 class StreamConsumed(AiosonicError):
-    """Raised when the body of a streamed response is read after it was already iterated."""
+    """Raised when a body that was already consumed is needed again.
 
-    def __init__(self):
-        super().__init__("attempted to read or iterate a response body that was already consumed")
+    It is a streamed response body read after it was iterated, or a request body that can not be sent again to
+    follow a redirect.
+    """
+
+    def __init__(self, message: str = "attempted to read or iterate a response body that was already consumed"):
+        super().__init__(message)

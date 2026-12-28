@@ -6,12 +6,12 @@ from abc import ABC, abstractmethod
 from collections import deque
 from asyncio import Queue, Semaphore, wait_for
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Optional, Set
 from urllib.parse import ParseResult
 from weakref import WeakSet
 
 from aiosonic.exceptions import ConnectionPoolAcquireTimeout, TimeoutException
-from aiosonic.http2 import Http2Config
+from aiosonic.http2 import Http2Config, Http2Handler
 from aiosonic.timeout import Timeouts
 from aiosonic.utils import connection_key
 
@@ -63,6 +63,7 @@ class BasePool(ABC):
         self.http2_config = http2_config or Http2Config()
         self._connections = WeakSet()
         self._close_on_release = set()
+        self.detached_handlers: Set[Http2Handler] = set()
         self._init_pool(connection_cls)
 
     def _new_connection(self, connection_cls):
@@ -70,7 +71,12 @@ class BasePool(ABC):
         self._connections.add(conn)
         return conn
 
+    def _close_detached_handlers(self) -> None:
+        for handler in list(self.detached_handlers):
+            handler.close()
+
     def _close_connections(self, idle) -> None:
+        self._close_detached_handlers()
         for conn in list(self._connections):
             if conn in idle:
                 conn.close()
@@ -324,6 +330,7 @@ class Http2MultiplexPool(BasePool):
 
     async def cleanup(self) -> None:
         """Close all shared host connections."""
+        self._close_detached_handlers()
         for conn in self.connections.values():
             conn.close()
         self.connections.clear()

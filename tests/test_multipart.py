@@ -1,9 +1,9 @@
 import asyncio
 import gc
 from contextlib import aclosing
-from io import BytesIO
+from io import BytesIO, UnsupportedOperation
 from pathlib import Path
-from typing import AsyncGenerator, AsyncIterator, Dict
+from typing import IO, AsyncGenerator, AsyncIterator, Dict, List, Tuple
 
 import pytest
 from pytest_mock import MockerFixture
@@ -11,7 +11,7 @@ from pytest_mock import MockerFixture
 import aiosonic
 from aiosonic.client import MultipartFile, _send_multipart
 from aiosonic.connection import Connection
-from aiosonic.exceptions import ConnectionDisconnected
+from aiosonic.exceptions import ConnectionDisconnected, StreamConsumed
 from aiosonic.multipart import MultipartForm
 
 
@@ -37,10 +37,23 @@ async def test_multipartform_separates_file_content_from_boundary():
     assert b"ABC\r\n--test-boundary\r\n" in body
 
 
+def _track_opens(mocker: MockerFixture) -> List[IO[bytes]]:
+    handles: List[IO[bytes]] = []
+
+    def tracked_open(*args: str) -> IO[bytes]:
+        handles.append(open(*args))
+        return handles[-1]
+
+    mocker.patch("aiosonic.multipart.open", tracked_open, create=True)
+    return handles
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form_body", [True, False])
 @pytest.mark.parametrize("read_data", [True, False])
-async def test_interrupted_multipart_file(form_body: bool, read_data: bool, tmp_path: Path) -> None:
+async def test_interrupted_multipart_file(
+    form_body: bool, read_data: bool, mocker: MockerFixture, tmp_path: Path
+) -> None:
     """The two readers open path-backed files at different points in the body."""
     path = tmp_path / "bar.txt"
     path.write_bytes(b"bar")
@@ -54,18 +67,18 @@ async def test_interrupted_multipart_file(form_body: bool, read_data: bool, tmp_
         form.add_field("file", part)
         return form.get_buffer()
 
+    opened = _track_opens(mocker)
     body = await build()
     async with aclosing(body):
         await anext(body)
-        assert part._file_obj is None
+        assert not opened
         assert b'filename="bar.txt"' in await anext(body)
-        assert (part._file_obj is None) is form_body
+        assert bool(opened) is not form_body
         if read_data:
             assert await anext(body) == path.read_bytes()
-            assert not part.file_obj.closed
-        handle = part._file_obj
-    assert (handle is None) is (form_body and not read_data)
-    assert handle is None or handle.closed
+            assert not opened[0].closed
+    assert bool(opened) is not (form_body and not read_data)
+    assert all(handle.closed for handle in opened)
     path.write_bytes(b"a longer file")
     async with aclosing(await build()) as retry:
         sent = b"".join([chunk async for chunk in retry])
@@ -179,12 +192,11 @@ async def test_interrupted_send_closes_only_the_clients_multipart_generator(
     payload = b"payload of the upload"
     path = tmp_path / "input.txt"
     path.write_bytes(payload)
-    handles = []
+    opened = _track_opens(mocker)
     write = Connection.write
 
     def lose_connection(connection: Connection, data: bytes) -> None:
         if payload in data:
-            handles.append(part._file_obj)
             raise ConnectionDisconnected()
         write(connection, data)
 
@@ -197,11 +209,134 @@ async def test_interrupted_send_closes_only_the_clients_multipart_generator(
     async with aiosonic.HTTPClient() as client:
         with pytest.raises(ConnectionDisconnected):
             await client.post(http_serv + "/post", data={"file": part}, multipart=True)
-        assert handles[0].closed
+        assert opened[0].closed
         async with aclosing(source()) as body:
             with pytest.raises(ConnectionDisconnected):
                 await client.post(http_serv + "/post", data=body)
             assert await anext(body) == b"remaining"
+
+
+def _expected_body(*parts: Tuple[str, str, str]) -> str:
+    body = "".join(
+        f'--boundary-{"b" * 32}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"'
+        f"\r\n\r\n{content}\r\n"
+        for name, filename, content in parts
+    )
+    return f"{body}--boundary-{'b' * 32}--"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("server, path", [("http_serv", "/redirect?code=307"), ("http2_serv", "/redirect")])
+async def test_followed_redirect_sends_the_multipart_dict_again(
+    server: str, path: str, request: pytest.FixtureRequest, mocker: MockerFixture, tmp_path: Path
+) -> None:
+    mocker.patch("aiosonic.client.token_hex", return_value="b" * 32)
+    (tmp_path / "own.txt").write_bytes(b"from a path")
+    (tmp_path / "supplied.txt").write_bytes(b"skipped,from the caller")
+    url = request.getfixturevalue(server)
+    with open(tmp_path / "supplied.txt", "rb") as supplied:
+        data = {"a": supplied, "b": MultipartFile(str(tmp_path / "own.txt"))}
+        async with aiosonic.HTTPClient(verify_ssl=False, http2=server == "http2_serv") as client:
+            response = await client.post(url + path, data=data, multipart=True, follow=True)
+            assert [hop.status_code for hop in response.history] in ([307], [308])
+            assert await response.text() == _expected_body(
+                ("a", "supplied.txt", "skipped,from the caller"), ("b", "own.txt", "from a path")
+            )
+        assert supplied.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_interrupted_resend_closes_the_multipart_file_object(
+    http_serv: str, mocker: MockerFixture, tmp_path: Path
+) -> None:
+    path = tmp_path / "input.txt"
+    path.write_bytes(b"payload")
+    write = Connection.write
+    sends: List[bytes] = []
+
+    def lose_the_resend(connection: Connection, data: bytes) -> None:
+        if b"payload" in data:
+            sends.append(data)
+            if len(sends) == 2:
+                raise ConnectionDisconnected()
+        write(connection, data)
+
+    mocker.patch.object(Connection, "write", lose_the_resend)
+    with open(path, "rb") as supplied:
+        async with aiosonic.HTTPClient() as client:
+            with pytest.raises(ConnectionDisconnected):
+                await client.post(http_serv + "/redirect?code=307", data={"a": supplied}, multipart=True, follow=True)
+        assert len(sends) == 2
+        assert supplied.closed
+
+
+class _OneShotFile(BytesIO):
+    name = "tests/files/bar.txt"
+
+    def tell(self) -> int:
+        raise UnsupportedOperation("tell")
+
+    def seek(self, *args: int) -> int:
+        raise UnsupportedOperation("seek")
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("body", ["iterator", "one_shot_file"])
+async def test_followed_redirect_refuses_a_body_it_can_not_send_again(http_serv: str, body: str) -> None:
+    async def source() -> AsyncIterator[bytes]:
+        yield b"payload"
+
+    supplied = _OneShotFile(Path(_OneShotFile.name).read_bytes())
+    kwargs = {"data": source()} if body == "iterator" else {"data": {"a": supplied}, "multipart": True}
+    async with aiosonic.HTTPClient() as client:
+        with pytest.raises(StreamConsumed, match="can not be sent again"):
+            await client.post(http_serv + "/redirect?code=307", follow=True, **kwargs)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_path_multipart_file_is_sent_again(http_serv: str, mocker: MockerFixture, tmp_path: Path) -> None:
+    mocker.patch("aiosonic.client.token_hex", return_value="b" * 32)
+    path = tmp_path / "input.txt"
+    part = MultipartFile(str(path))
+    data = {"a": part, "b": part}
+    async with aiosonic.HTTPClient() as client:
+
+        async def post() -> str:
+            response = await client.post(http_serv + "/post", data=data, multipart=True)
+            return await response.text()
+
+        for content in ("first", "a longer second"):
+            path.write_text(content)
+            expected = _expected_body(("a", "input.txt", content), ("b", "input.txt", content))
+            assert await post() == expected
+            assert await asyncio.gather(post(), post()) == [expected, expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("from_path", [True, False])
+async def test_multipart_file_changed_after_a_failed_connection(
+    http_serv: str, from_path: bool, mocker: MockerFixture, tmp_path: Path
+) -> None:
+    mocker.patch("aiosonic.client.token_hex", return_value="b" * 32)
+    path = tmp_path / "input.txt"
+    path.write_bytes(b"first")
+    supplied = BytesIO(b"first")
+    part = MultipartFile(str(path) if from_path else supplied, filename="input.txt")
+    async with aiosonic.HTTPClient() as client:
+        refused = mocker.patch.object(Connection, "connect", side_effect=OSError("refused"))
+        with pytest.raises(OSError, match="refused"):
+            await client.post(http_serv + "/post", data={"a": part}, multipart=True)
+        mocker.stop(refused)
+        path.write_bytes(b"a longer second")
+        supplied.write(b"a longer second")
+        supplied.seek(0)
+        response = await client.post(http_serv + "/post", data={"a": part}, multipart=True)
+        assert await response.text() == _expected_body(("a", "input.txt", "a longer second"))
 
 
 @pytest.mark.asyncio

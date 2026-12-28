@@ -41,10 +41,11 @@ from aiosonic.exceptions import (
     MissingWriterException,
     ReadTimeout,
     RequestTimeout,
+    StreamConsumed,
     TimeoutException,
 )
 from aiosonic.http2 import Http2Config
-from aiosonic.multipart import MultipartFile, MultipartForm, _file_chunks
+from aiosonic.multipart import MultipartFile, MultipartForm, _file_chunks, _HeldFile, _hold_files
 from aiosonic.proxy import Proxy, proxy_from_environment
 from aiosonic.resolver import get_loop
 from aiosonic.timeout import Timeouts
@@ -571,6 +572,8 @@ def _prepare_request_headers(
 
 def _handle_chunk(chunk: bytes, connection: Connection):
     """Handle chunk sending in transfer-encoding chunked."""
+    if chunk == b"":
+        return
     chunk_size = hex(len(chunk)).replace("0x", "") + CRLF
 
     if not connection.writer:
@@ -600,6 +603,7 @@ async def _send_multipart(
     boundary: str,
     headers: HeadersType,
     chunk_size: int = _CHUNK_SIZE,
+    held: Optional[Dict[int, _HeldFile]] = None,
 ) -> AsyncIterator[bytes]:
     """Asynchronous iterator that streams multipart content.
 
@@ -614,7 +618,7 @@ async def _send_multipart(
         if isinstance(val, MultipartFile):
             filename = val.filename
             content_type = val.content_type
-            file_size = val.size
+            file_size = val._size_to_send()
         elif isinstance(val, IOBase):
             file_obj = val
             filename = basename(val.name) if hasattr(val, "name") else "file"
@@ -664,7 +668,7 @@ async def _send_multipart(
             if content_type:
                 to_write += f"Content-Type: {content_type}{CRLF}"
             to_write += CRLF
-            async with aclosing(_file_chunks(val, chunk_size, header=to_write)) as chunks:
+            async with aclosing(_file_chunks(val, chunk_size, header=to_write, held=held)) as chunks:
                 async for chunk in chunks:
                     yield chunk
             yield CRLF.encode()
@@ -720,7 +724,7 @@ class _RequestSpec:
 
 
 async def _build_body(
-    method: str, data: Optional[DataType], multipart: bool, headers: HttpHeaders
+    method: str, data: Optional[DataType], multipart: bool, headers: HttpHeaders, held: Dict[int, _HeldFile]
 ) -> Tuple[ParsedBodyType, Optional[str], bool]:
     """Encode the data of a request, adding its content headers.
 
@@ -744,12 +748,27 @@ async def _build_body(
         if not isinstance(data, dict):
             raise ValueError("data should be dict")
         boundary = f"boundary-{token_hex(16)}"
-        return await _send_multipart(data, boundary, headers), boundary, False
+        return await _send_multipart(data, boundary, headers, held=held), boundary, False
     if data:
         return http_parser.setup_body_request(data, headers), None, True
     if declared_length is not None:
         http_parser.add_header(headers, "Content-Length", "0")
     return b"", None, True
+
+
+async def _rebuild_body(
+    spec: _RequestSpec, data: Optional[DataType], held: Dict[int, _HeldFile]
+) -> AsyncIterator[bytes]:
+    """Build again a body that was consumed, for a redirect that keeps it.
+
+    Raises:
+        StreamConsumed: If it can not be read again: an iterator, or a multipart file object that is not seekable.
+    """
+    if not spec.multipart:
+        raise StreamConsumed("the request body is an iterator, it can not be sent again to follow the redirect")
+    for file in held.values():
+        file.rewind()
+    return await _send_multipart(data, spec.boundary, spec.headers, held=held)
 
 
 def _connect_target(
@@ -764,6 +783,36 @@ def _connect_target(
     return http_parser.get_url_parsed(proxy.host), None, proxy_target
 
 
+class _Lease:
+    """A connection used by one request, left alone if it no longer holds the HTTP/2 socket the request used."""
+
+    def __init__(self, connection: Connection):
+        self.connection = connection
+        self._handler = connection.h2handler
+
+    @property
+    def stale(self) -> bool:
+        return self._handler is not None and (
+            self._handler.detached or self.connection.h2handler not in (None, self._handler)
+        )
+
+    async def __aenter__(self) -> _Lease:
+        await self.connection.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        if self.stale:
+            self.connection.pool.release(self.connection)
+        else:
+            await self.connection.__aexit__(*exc_info)
+
+
+def _unmark_before_send(exc: BaseException) -> None:
+    """Drop the mark of another request, made by application code, from an error raised after connecting."""
+    if getattr(exc, "before_send", False):
+        setattr(exc, "before_send", False)
+
+
 async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Optional[Proxy]) -> HttpResponse:
     """Acquire a connection and exchange the request over it.
 
@@ -772,13 +821,23 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
     timeouts = spec.timeouts or connector.timeouts
     url_connect, connect_ssl, proxy_target = _connect_target(spec.url, proxy, spec.ssl)
     args = url_connect, spec.verify, connect_ssl, timeouts, spec.http2
-    async with await connector.acquire(*args, proxy_target=proxy_target) as connection:
+    try:
+        acquired = await connector.acquire(*args, proxy_target=proxy_target)
+    except Exception as exc:
+        setattr(exc, "before_send", True)
+        raise
+    async with _Lease(acquired) as lease:
+        connection = lease.connection
         reused = connection.reused
         try:
             return await _exchange(connection, spec, proxy, timeouts)
         except ConnectionDisconnected as exc:
-            connection.close()
+            if not lease.stale:
+                connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
+        except Exception as exc:
+            _unmark_before_send(exc)
+            raise
         finally:
             if spec.boundary and isasyncgen(spec.body):
                 await spec.body.aclose()
@@ -1215,6 +1274,12 @@ class HTTPClient:
         When a reused keep-alive connection drops before the response, the request is sent again over another
         connection (3 attempts at most) if its method is idempotent and its body is not an iterator. Otherwise
         :class:`aiosonic.exceptions.ConnectionDisconnected` is raised.
+
+        A followed redirect that keeps the method sends the body again, also to another origin: ``json``, bytes and
+        ``multipart`` bodies, files included. A ``multipart`` dict is built again, rewinding the file objects given
+        in it, which are closed when the request ends.
+        :class:`aiosonic.exceptions.StreamConsumed` is raised if the body is an iterator, or if one of those file
+        objects is not seekable. Such a redirect from https to http sends that body, files included, unencrypted.
         """
         http_parser.validate_method(method)
         follow = follow if follow is not None else self.follow
@@ -1240,7 +1305,8 @@ class HTTPClient:
                 name for name, value in headers.lower_items() if name not in given or given[name] != value
             )
 
-        body, boundary, transfer_chunked = await _build_body(method, data, multipart, headers)
+        held = _hold_files(data) if follow and multipart and isinstance(data, dict) else {}
+        body, boundary, transfer_chunked = await _build_body(method, data, multipart, headers, held)
 
         max_redirects = max_redirects if max_redirects is not None else self.max_redirects
         max_decompressed_size = (
@@ -1264,46 +1330,55 @@ class HTTPClient:
             auth_headers=auth_headers,
         )
         history: List[HttpResponse] = []
-        while True:
-            first_drop: Optional[ConnectionDisconnected] = None
-            try:
-                response = await self._send_once(spec)
-            except ConnectionDisconnected as exc:
-                first_drop = exc
-            if first_drop is not None:
+        try:
+            while True:
+                first_drop: Optional[ConnectionDisconnected] = None
                 try:
-                    response = await _retry_after_disconnect(
-                        partial(self._send_once, spec), spec.method, spec.body, first_drop
-                    )
-                    first_drop.__traceback__ = None
-                finally:
-                    first_drop = None
-            response.history = history
+                    response = await self._send_once(spec)
+                except ConnectionDisconnected as exc:
+                    first_drop = exc
+                if first_drop is not None:
+                    try:
+                        response = await _retry_after_disconnect(
+                            partial(self._send_once, spec), spec.method, spec.body, first_drop
+                        )
+                        first_drop.__traceback__ = None
+                    finally:
+                        first_drop = None
+                response.history = history
 
-            try:
-                await self._run_hooks("response", response)
-                if self.handle_cookies:
-                    self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
-            except BaseException:
+                try:
+                    await self._run_hooks("response", response)
+                    if self.handle_cookies:
+                        self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
+                except BaseException as exc:
+                    _unmark_before_send(exc)
+                    await response.aclose()
+                    raise
+
+                if not (
+                    follow and response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location")
+                ):
+                    return response
+
                 await response.aclose()
-                raise
-
-            if not (follow and response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location")):
-                return response
-
-            await response.aclose()
-            history = [*history, response]
-            (urlparsed, method, body, transfer_chunked, max_redirects) = self._handle_redirect(
-                current_urlparsed=spec.url,
-                headers=spec.headers,
-                response=response,
-                max_redirects=max_redirects,
-                method=spec.method,
-                body=spec.body,
-                transfer_chunked=spec.transfer_chunked,
-                auth_headers=spec.auth_headers,
-            )
-            spec = replace(spec, url=urlparsed, method=method, body=body, transfer_chunked=transfer_chunked)
+                history = [*history, response]
+                (urlparsed, method, body, transfer_chunked, max_redirects) = self._handle_redirect(
+                    current_urlparsed=spec.url,
+                    headers=spec.headers,
+                    response=response,
+                    max_redirects=max_redirects,
+                    method=spec.method,
+                    body=spec.body,
+                    transfer_chunked=spec.transfer_chunked,
+                    auth_headers=spec.auth_headers,
+                )
+                if body is spec.body and not _is_replayable(body):
+                    body = await _rebuild_body(spec, data, held)
+                spec = replace(spec, url=urlparsed, method=method, body=body, transfer_chunked=transfer_chunked)
+        finally:
+            for file in held.values():
+                file.release()
 
     async def _send_once(self, spec: _RequestSpec) -> HttpResponse:
         """Send one attempt of a request, without retries or redirects, and time it."""
