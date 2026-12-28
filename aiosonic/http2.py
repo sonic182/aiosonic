@@ -18,6 +18,7 @@ dlogger = get_debug_logger()
 _RST_STREAM_FRAME_TYPE = 3
 _MAX_UNSENT_REPLIES = 1024 * 1024
 _MERGED_CHUNK_SIZE = 16 * 1024
+_MAX_WINDOW_SIZE = 2**31 - 1
 
 
 @dataclass(frozen=True, eq=True)
@@ -32,7 +33,7 @@ class Http2Config:
 
     initial_window_size: int = field(
         default=2**22,  # 4 MiB
-        metadata={"description": "Flow-control window (bytes) advertised for the connection and new streams"},
+        metadata={"description": "Flow-control window (bytes) advertised for new streams"},
     )
     max_streams: int = field(
         default=100,
@@ -47,11 +48,13 @@ class Http2Config:
         """
         return hash((self.initial_window_size, self.max_streams))
 
+
 IGNORED_EVENTS = tuple(
     evt
     for evt in (
         getattr(h2.events, "PriorityUpdated", None),
         getattr(h2.events, "UnknownFrameReceived", None),
+        h2.events.PingAckReceived,
         getattr(h2.events, "AlternativeServiceAvailable", None),
         getattr(h2.events, "PushPromiseReceived", None),
         getattr(h2.events, "PushedStreamReset", None),
@@ -166,10 +169,8 @@ class Http2Handler(object):
 
         self.loop = asyncio.get_event_loop()
         h2conn.initiate_connection()
-        h2conn.update_settings(
-            {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self.http2_config.initial_window_size}
-        )
-        h2conn.increment_flow_control_window(self.http2_config.initial_window_size)
+        h2conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self._stream_window_size()})
+        h2conn.increment_flow_control_window(_MAX_WINDOW_SIZE - 65535)
 
         self.requests: Dict[int, dict] = {}
         self._released: List[int] = []
@@ -334,15 +335,23 @@ class Http2Handler(object):
         def flow_cb(length: int):
             nonlocal consumed
             consumed += length
-            if consumed >= self._window_update_size():
-                self._credit(consumed, stream_id)
+            step = self._window_update_size()
+            if consumed >= step:
+                self._credit(consumed - consumed % step, stream_id)
                 self._flush()
-                consumed = 0
+                consumed %= step
 
         return flow_cb
 
+    def _stream_window_size(self) -> int:
+        """Odd, and grown in even steps, so that a body of an even size never fills it exactly.
+
+        A Node server that has no window left when its body ends resets the stream without ``END_STREAM``.
+        """
+        return min((self.http2_config.initial_window_size + 1) | 1, _MAX_WINDOW_SIZE)
+
     def _window_update_size(self) -> int:
-        return self.http2_config.initial_window_size // 4
+        return max(self.http2_config.initial_window_size // 4 & ~1, 1)
 
     def _credit(self, length: int, stream_id: Optional[int] = None) -> None:
         if length:
