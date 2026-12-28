@@ -96,6 +96,39 @@ async def test_keepalive_reuse_respects_connection_lifecycle(http_serv, max_requ
         await client.aclose()
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(5)
+async def test_max_conn_requests_recycles_the_connection_once_per_limit():
+    accepted = 0
+
+    async def handle(reader, writer):
+        nonlocal accepted
+        accepted += 1
+        try:
+            while True:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    client = aiosonic.HTTPClient(TCPConnector({":default": PoolConfig(size=1, max_conn_requests=2)}))
+    connections = []
+    async with server:
+        try:
+            for _ in range(6):
+                response = await client.get(url)
+                assert await response.text() == "ok"
+                connections.append(accepted)
+        finally:
+            await client.aclose()
+    assert connections == [1, 1, 2, 2, 3, 3]
+
+
 def test_is_connected_false_before_connect():
     from aiosonic.pools import CyclicQueuePool, PoolConfig
 
