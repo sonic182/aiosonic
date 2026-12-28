@@ -2,7 +2,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional, Set, Union
+from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 import h2.errors
 import h2.events
@@ -33,7 +33,7 @@ class Http2Config:
 
     initial_window_size: int = field(
         default=2**22,  # 4 MiB
-        metadata={"description": "Flow-control window (bytes) advertised for new streams"},
+        metadata={"description": "Flow-control window (bytes) of new streams, advertised as 1 or 2 bytes more"},
     )
     max_streams: int = field(
         default=100,
@@ -105,7 +105,9 @@ def _drop_stream_resets(data: bytes) -> bytes:
     return bytes(kept)
 
 
-def _declared_length(request_headers, response_headers) -> Optional[int]:
+def _declared_length(
+    request_headers: Iterable[Tuple[str, str]], response_headers: Iterable[Tuple[bytes, bytes]]
+) -> Optional[int]:
     """Body size declared by a final response, or None when it does not tell where the body ends."""
     response = dict(response_headers)
     if dict(request_headers).get(":method", "").upper() == "HEAD" or response.get(b":status") in (b"204", b"304"):
@@ -353,7 +355,7 @@ class Http2Handler(object):
         return flow_cb
 
     def _stream_window_size(self) -> int:
-        """Odd, and grown in even steps, so that a body of an even size never fills it exactly.
+        """Odd, and from a window of 8 bytes grown in even steps, so that a body of an even size never fills it.
 
         A Node server that has no window left when its body ends resets the stream without ``END_STREAM``.
         """

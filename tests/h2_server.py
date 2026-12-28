@@ -24,7 +24,8 @@ class H2Server:
     stops crediting the stream of the request body, which only a bigger initial window lets end. ``/early-response``
     and ``/early-reset`` reset the stream before the request body ends, with and without a ``413`` response.
     ``/queued-open`` answers like ``/queued``, with a header that is not UTF-8 and without ending the response.
-    ``/reset-after/<size>`` declares 100 bytes, sends ``size`` and resets the stream without an error.
+    ``/reset-after/<size>`` declares 100 bytes, sends ``size`` and resets the stream without an error;
+    ``/cancel-after/<size>`` resets it with ``CANCEL``.
     """
 
     def __init__(self, max_streams: Optional[int] = None, window: Optional[int] = None):
@@ -142,10 +143,10 @@ class H2Server:
             self.paths.append(path)
             if path.startswith("/bytes/"):
                 respond(stream_id, b"a" * int(path.rsplit("/", 1)[1]))
-            elif path.startswith("/reset-after/"):
+            elif path.startswith(("/reset-after/", "/cancel-after/")):
                 conn.send_headers(stream_id, [(":status", "200"), ("content-length", "100")])
                 conn.send_data(stream_id, b"a" * int(path.rsplit("/", 1)[1]))
-                conn.reset_stream(stream_id, 0)
+                conn.reset_stream(stream_id, 0 if path.startswith("/reset") else 8)
             elif path == "/hold-headers":
                 asyncio.ensure_future(later(lambda: respond(stream_id, b"held")))
             elif path == "/hold-body":

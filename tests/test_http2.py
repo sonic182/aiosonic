@@ -1197,15 +1197,17 @@ async def test_h2_unsolicited_ping_ack_is_ignored():
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("sent", [100, 99])
-async def test_h2_reset_without_error_ends_only_a_complete_body(sent):
+@pytest.mark.parametrize(
+    "path,complete", [("reset-after/100", True), ("reset-after/99", False), ("cancel-after/100", False)]
+)
+async def test_h2_reset_without_error_ends_only_a_complete_body(path, complete):
     async with H2Server(max_streams=1) as server:
         async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
             for _ in range(2):
-                response = await _soon(client.get(f"{server.url}/reset-after/{sent}"))
+                response = await _soon(client.get(f"{server.url}/{path}"))
                 await asyncio.sleep(0.05)
-                if sent == 100:
-                    assert await _soon(response.content()) == b"a" * sent
+                if complete:
+                    assert await _soon(response.content()) == b"a" * 100
                 else:
                     with pytest.raises(ConnectionDisconnected):
                         await _soon(response.content())
@@ -1214,3 +1216,25 @@ async def test_h2_reset_without_error_ends_only_a_complete_body(sent):
             assert not connection.h2handler.requests
         assert server.connections == 1
         assert not server.resets
+
+
+@pytest.mark.asyncio
+async def test_h2_stream_credits_are_even(mocker):
+    connection = mocker.MagicMock()
+    connection.h2conn = mocker.MagicMock()
+    connection.writer.drain = mocker.AsyncMock()
+    connection.reader.read = mocker.AsyncMock(return_value=b"")
+    handler = Http2Handler(connection, Http2Config(initial_window_size=100))
+    lengths = [1, 3, 25, 7, 99, 101]
+
+    flow_cb = handler._make_flow_cb(1)
+    for length in lengths:
+        flow_cb(length)
+
+    calls = connection.h2conn.increment_flow_control_window.call_args_list
+    credits = [call.args[0] for call in calls if call.args[1:] == (1,)]
+    assert credits and not any(credit % 2 for credit in credits)
+    assert 0 <= sum(lengths) - sum(credits) < 100 // 4
+
+    handler.cleanup()
+    await asyncio.sleep(0)
