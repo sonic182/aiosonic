@@ -14,7 +14,7 @@ from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from functools import lru_cache, partial
 from http import HTTPStatus, cookies
-from inspect import isawaitable
+from inspect import isasyncgen, isawaitable
 from io import IOBase
 from json import dumps as json_dumps
 from json import loads
@@ -44,7 +44,7 @@ from aiosonic.exceptions import (
     TimeoutException,
 )
 from aiosonic.http2 import Http2Config
-from aiosonic.multipart import MultipartFile, MultipartForm
+from aiosonic.multipart import MultipartFile, MultipartForm, _file_chunks
 from aiosonic.proxy import Proxy, proxy_from_environment
 from aiosonic.resolver import get_loop
 from aiosonic.timeout import Timeouts
@@ -128,6 +128,7 @@ class HttpResponse:
         self.method = ""
         self._remaining: Optional[int] = None
         self.max_decompressed_size = DEFAULT_MAX_DECOMPRESSED_SIZE
+        self._h2_body_started = False
         self._h2_chunk_queue = None
         self._h2_sem_release = None
         self._h2_flow_cb = None
@@ -301,9 +302,17 @@ class HttpResponse:
         return json_decoder(body)
 
     async def read_chunks(self) -> AsyncIterator[bytes]:
-        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed)."""
+        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed).
+
+        Raises:
+            ConnectionDisconnected: If an HTTP/2 stream is reset, or its body is read again after a read that did
+                not reach its end.
+        """
+        if self._h2_body_started and not self.chunks_readed:
+            raise ConnectionDisconnected("HTTP/2 body read was interrupted")
         queue = self._h2_chunk_queue
         if queue is not None:
+            self._h2_body_started = True
             try:
                 while not self.chunks_readed:
                     chunk = await queue.get()
@@ -641,11 +650,9 @@ async def _send_multipart(
             yield (f"--{boundary}{CRLF}").encode()
 
             if isinstance(val, IOBase):
-                file_obj = val
-                filename = basename(getattr(file_obj, "name", "file"))
+                filename = basename(getattr(val, "name", "file"))
                 content_type = None
             elif isinstance(val, MultipartFile):
-                file_obj = val.file_obj
                 filename = val.filename
                 content_type = val.content_type
             else:
@@ -657,15 +664,9 @@ async def _send_multipart(
             if content_type:
                 to_write += f"Content-Type: {content_type}{CRLF}"
             to_write += CRLF
-            yield to_write.encode()
-
-            loop = get_loop()
-            while True:
-                chunk = await loop.run_in_executor(None, file_obj.read, chunk_size)
-                if not chunk:
-                    break
-                yield chunk
-            file_obj.close()
+            async with aclosing(_file_chunks(val, chunk_size, header=to_write)) as chunks:
+                async for chunk in chunks:
+                    yield chunk
             yield CRLF.encode()
 
         # final boundary
@@ -778,6 +779,9 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
         except ConnectionDisconnected as exc:
             connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
+        finally:
+            if spec.boundary and isasyncgen(spec.body):
+                await spec.body.aclose()
 
 
 async def _exchange(
@@ -1284,7 +1288,7 @@ class HTTPClient:
                 await response.aclose()
                 raise
 
-            if not (follow and response.status_code in {301, 302, 303, 307, 308}):
+            if not (follow and response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location")):
                 return response
 
             await response.aclose()
@@ -1378,10 +1382,7 @@ class HTTPClient:
                 response._connection.keep = False
 
         # 3) get Location
-        location = response.headers.get("location")
-        if not location:
-            # No valid redirect target; just return current state (treat as terminal)
-            return current_urlparsed, method, body, transfer_chunked, max_redirects
+        location = response.headers["location"]
 
         # 4) resolve absolute/relative Location correctly
         current_url = current_urlparsed.geturl()

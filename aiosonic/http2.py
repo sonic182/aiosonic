@@ -286,6 +286,11 @@ class Http2Handler(object):
             await self._send_sync_iter(stream_id, body)
 
     async def _send_bytes(self, stream_id: int, body_bytes: bytes) -> None:
+        if not body_bytes:
+            self.h2conn.end_stream(stream_id)
+            await self.check_to_write()
+            return
+
         max_frame = getattr(self.h2conn, "max_outbound_frame_size", 65535)
         remaining = len(body_bytes)
         offset = 0
@@ -441,8 +446,12 @@ class Http2Handler(object):
 
     def _on_stream_reset(self, event: h2.events.StreamReset) -> None:
         req = self.requests.get(event.stream_id)
-        if req and not req["future"].done():
+        if not req:
+            return
+        if not req["future"].done():
             req["future"].set_exception(ConnectionDisconnected())
+        else:
+            req["chunk_queue"].put_nowait(ConnectionDisconnected())
 
     def _on_disconnect(self) -> None:
         self._closing = True
