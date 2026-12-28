@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
-- When a multipart upload stops early, aiosonic closes files it opened, waiting for any in-progress read to finish. An interrupted read leaves caller-supplied files open.
+- When a multipart upload stops early, aiosonic closes files it opened, waiting for any in-progress read to finish. An interrupted read leaves caller-supplied files open. A `MultipartFile` given a path whose read was interrupted is read from the start when it is sent again; before, it continued where the upload had stopped.
 
 ## [1.5.0] 2026-12-11
 

@@ -90,7 +90,7 @@ async def _file_chunks(
 ) -> AsyncGenerator[bytes, None]:
     """Release files opened by aiosonic even if the consumer stops during a worker read."""
     if isinstance(part, MultipartFile):
-        owned = part.file_path is not None
+        owned = owned or part.file_path is not None
         file_obj = part.file_obj
     else:
         file_obj = part
@@ -102,12 +102,16 @@ async def _file_chunks(
         loop = get_loop()
         while True:
             pending = loop.run_in_executor(None, file_obj.read, chunk_size)
-            data = await asyncio.shield(pending) if owned else await pending
+            if owned:
+                await asyncio.wait([pending])
+            data = await pending
             if not data:
                 break
             yield data
     except BaseException:
         if owned:
+            if isinstance(part, MultipartFile):
+                part._file_obj = None
             if pending is not None and not pending.done():
                 pending.add_done_callback(partial(_close_interrupted, file_obj))
             else:

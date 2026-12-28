@@ -14,8 +14,7 @@ from datetime import timedelta
 from email.utils import parsedate_to_datetime
 from functools import lru_cache, partial
 from http import HTTPStatus, cookies
-from inspect import isasyncgen as _isasyncgen
-from inspect import isawaitable
+from inspect import isasyncgen, isawaitable
 from io import IOBase
 from json import dumps as json_dumps
 from json import loads
@@ -772,7 +771,7 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
             connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
         finally:
-            if spec.boundary and _isasyncgen(spec.body):
+            if spec.boundary and isasyncgen(spec.body):
                 await spec.body.aclose()
 
 
