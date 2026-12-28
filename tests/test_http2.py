@@ -4,6 +4,7 @@ import platform
 import ssl
 import sys
 import weakref
+from typing import AsyncIterator
 
 import h2.events
 import h2.settings
@@ -252,6 +253,24 @@ async def test_stream_request_body_h2(http2_serv):
         assert res.http_version == "2"
         text = await res.text()
         assert text == "foobarbaz"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_h2_empty_upload_iterator(http2_serv: str, asynchronous: bool) -> None:
+    """Empty iterators and empty chunks still end the request stream."""
+
+    async def empty_chunks() -> AsyncIterator[bytes]:
+        yield b""
+        yield b""
+
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+        body = empty_chunks() if asynchronous else iter(())
+        response = await client.post(http2_serv + "/posted", data=body, timeouts=Timeouts(request_timeout=2))
+        assert response.http_version == "2"
+        assert response.status_code == 200
+        assert await response.content() == b""
 
 
 @pytest.mark.asyncio
