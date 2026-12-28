@@ -195,6 +195,12 @@ const handlers = {
     sendResponse(res, 200, 'text/plain', `${keepalive_calls}`);
   },
 
+  'POST /redirect': async (req, res, parsedUrl) => {
+    await readBody(req);
+    res.writeHead(parseInt(parsedUrl.query.code, 10), { 'Location': '/post', 'Content-Length': 0 });
+    res.end();
+  },
+
   'POST /post': async (req, res) => {
     const body = await readBody(req);
 

@@ -12,6 +12,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An empty request iterator over HTTP/2 ends the upload, so a server waiting for the complete body can send its response.
 - Reading the body of an HTTP/2 stream reset after its headers now raises `ConnectionDisconnected` after any bytes already received. Previously the reader could wait forever. Reading again an HTTP/2 body whose read was abandoned before the end, by a timeout or a `break`, raises it too; before, it could wait forever or return only the rest of the body.
 - When a multipart upload stops early, aiosonic closes the files it opened, after any read in progress; an interrupted read leaves caller-supplied files open. A `MultipartFile` given a path whose read was interrupted is read from the start when sent again, but a form with `add_file()` files has to be built again to be sent again.
+- A followed `307`/`308` (or other redirect that keeps the method) now sends a `multipart` dict body again in full, instead of the original headers with no body; the file objects given in it are rewound, and closed when the request ends. When the body can not be sent again (an iterator, or a file object that is not seekable), `StreamConsumed` is raised instead of sending an empty body.
+- A `MultipartFile` given a path can be sent again after a successful upload, used in several fields and shared by concurrent requests, and its `Content-Length` follows the current size of the file, instead of failing with `read of closed file` or sending a stale size.
 
 ## [1.5.0] 2026-12-11
 

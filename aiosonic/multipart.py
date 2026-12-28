@@ -2,6 +2,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from collections import Counter
 from contextlib import aclosing
 from functools import partial
 from io import IOBase
@@ -10,6 +11,7 @@ from secrets import token_hex
 from typing import AsyncGenerator, Dict, Optional, Union, cast
 from weakref import ReferenceType, ref
 
+from aiosonic.exceptions import StreamConsumed
 from aiosonic.resolver import get_loop
 
 _CHUNK_SIZE = 1024 * 1024  # 1mb
@@ -53,10 +55,19 @@ class MultipartFile:
             self._file_obj = open(self.file_path, "rb")
         return cast(IOBase, self._file_obj)
 
+    def _take_file_obj(self) -> IOBase:
+        """Give the file object to read. A path-backed one is handed over, so that each send has its own."""
+        if self.file_path is None:
+            return self.file_obj
+        file_obj, self._file_obj = self._file_obj, None
+        if file_obj is None or file_obj.closed:
+            file_obj = open(self.file_path, "rb")
+        return file_obj
+
     @property
     def size(self) -> int:
-        """Calculate and cache the file size efficiently."""
-        if self._size is None:
+        """Calculate the file size, which is cached only for a file object."""
+        if self._size is None or self.file_path is not None:
             if self.file_path is not None:
                 # We have a file path, use os.path.getsize for efficiency
                 try:
@@ -74,6 +85,12 @@ class MultipartFile:
                     self._size = 0
         return self._size
 
+    def _size_to_send(self) -> int:
+        """Measure the file again while it can be, as it may have changed since it was last sent."""
+        if not getattr(self._file_obj, "closed", True):
+            self._size = None
+        return self.size
+
 
 def _close_interrupted(file_obj: IOBase, pending: Optional[asyncio.Future[bytes]] = None) -> None:
     """Observe a late read failure without masking the error that stopped the upload."""
@@ -82,18 +99,71 @@ def _close_interrupted(file_obj: IOBase, pending: Optional[asyncio.Future[bytes]
     try:
         file_obj.close()
     except Exception:
-        logging.getLogger("aiosonic").warning("Could not close interrupted multipart file", exc_info=True)
+        logging.getLogger("aiosonic").warning("Could not close multipart file", exc_info=True)
+
+
+class _HeldFile:
+    """A caller's file object of a multipart dict, kept open while a redirect may send it again."""
+
+    __slots__ = ("file_obj", "start", "sent")
+
+    def __init__(self, file_obj: IOBase):
+        self.file_obj = file_obj
+        self.sent = False
+        try:
+            self.start: Optional[int] = file_obj.tell()
+            file_obj.seek(self.start)
+        except (AttributeError, OSError, ValueError):
+            self.start = None
+
+    def rewind(self):
+        """Go back to where the first send started.
+
+        Raises:
+            StreamConsumed: If the file object is not seekable.
+        """
+        if self.start is None:
+            raise StreamConsumed("a file object of the multipart body is not seekable, it can not be sent again")
+        self.file_obj.seek(self.start)
+
+    def release(self):
+        """Close the file object if it was read to the end."""
+        if self.sent:
+            _close_interrupted(self.file_obj)
+
+
+def _hold_files(data: Dict[str, Union[str, IOBase, MultipartFile]]) -> Dict[int, _HeldFile]:
+    """Hold the caller's file objects of a multipart dict.
+
+    One used in several fields is left out, as it is closed after the first one.
+    """
+    files = []
+    for value in data.values():
+        if isinstance(value, IOBase):
+            files.append(value)
+        elif isinstance(value, MultipartFile) and value.file_path is None:
+            files.append(value.file_obj)
+    uses = Counter(map(id, files))
+    return {id(file_obj): _HeldFile(file_obj) for file_obj in files if uses[id(file_obj)] == 1}
 
 
 async def _file_chunks(
-    part: Union[IOBase, MultipartFile], chunk_size: int, *, owned: bool = False, header: Optional[str] = None
+    part: Union[IOBase, MultipartFile],
+    chunk_size: int,
+    *,
+    owned: bool = False,
+    header: Optional[str] = None,
+    held: Optional[Dict[int, _HeldFile]] = None,
 ) -> AsyncGenerator[bytes, None]:
     """Release files opened by aiosonic even if the consumer stops during a worker read."""
     if isinstance(part, MultipartFile):
         owned = owned or part.file_path is not None
-        file_obj = part.file_obj
+        file_obj = part._take_file_obj()
     else:
         file_obj = part
+    kept = held.get(id(file_obj)) if held else None
+    if kept:
+        kept.sent = False
 
     pending: Optional[asyncio.Future[bytes]] = None
     try:
@@ -110,16 +180,16 @@ async def _file_chunks(
             yield data
     except BaseException:
         if owned:
-            if isinstance(part, MultipartFile):
-                part._file_obj = None
-                part._size = None
             if pending is not None and not pending.done():
                 pending.add_done_callback(partial(_close_interrupted, file_obj))
             else:
                 _close_interrupted(file_obj, pending)
         raise
     else:
-        file_obj.close()
+        if kept:
+            kept.sent = True
+        else:
+            file_obj.close()
 
 
 class MultipartForm:

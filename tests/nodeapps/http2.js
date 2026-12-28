@@ -38,6 +38,14 @@ function onRequest(req, res) {
       res.end(req.headers.cookie || 'no cookies');
     break;
 
+    case '/redirect':
+      req.resume()
+      req.on('end', () => {
+        res.writeHead(308, { 'location': '/posted' });
+        res.end()
+      })
+    break;
+
     case '/posted':
       let data = ''
       req.on('data', (chunk) => {
