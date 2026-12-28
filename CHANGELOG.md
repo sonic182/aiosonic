@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- A pooled connection that reaches `PoolConfig.max_conn_requests` (1000 by default) is replaced by a new one that is reused in turn. Before, the request count was not reset, so from then on every request on it opened a new TCP connection, and a new TLS session with https. A connection that serves one request at a time is now replaced after exactly that many requests, not one more ([#671](https://github.com/sonic182/aiosonic/issues/671)).
+- With `follow=True`, a redirect without a `Location` or with an empty one returns its response and body. Previously the client repeated the original request, including POST, until it raised `MaxRedirects`.
+- An empty request iterator over HTTP/2 ends the upload, so a server waiting for the complete body can send its response.
+- Reading the body of an HTTP/2 stream reset after its headers now raises `ConnectionDisconnected` after any bytes already received. Previously the reader could wait forever. Reading again an HTTP/2 body whose read was abandoned before the end, by a timeout or a `break`, raises it too; before, it could wait forever or return only the rest of the body.
 - When a multipart upload stops early, aiosonic closes the files it opened, after any read in progress; an interrupted read leaves caller-supplied files open. A `MultipartFile` given a path whose read was interrupted is read from the start when sent again, but a form with `add_file()` files has to be built again to be sent again.
 
 ## [1.5.0] 2026-12-11

@@ -128,6 +128,7 @@ class HttpResponse:
         self.method = ""
         self._remaining: Optional[int] = None
         self.max_decompressed_size = DEFAULT_MAX_DECOMPRESSED_SIZE
+        self._h2_body_started = False
         self._h2_chunk_queue = None
         self._h2_sem_release = None
         self._h2_flow_cb = None
@@ -301,9 +302,17 @@ class HttpResponse:
         return json_decoder(body)
 
     async def read_chunks(self) -> AsyncIterator[bytes]:
-        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed)."""
+        """Read the body in chunks, as they come from the server (compressed bodies are not decompressed).
+
+        Raises:
+            ConnectionDisconnected: If an HTTP/2 stream is reset, or its body is read again after a read that did
+                not reach its end.
+        """
+        if self._h2_body_started and not self.chunks_readed:
+            raise ConnectionDisconnected("HTTP/2 body read was interrupted")
         queue = self._h2_chunk_queue
         if queue is not None:
+            self._h2_body_started = True
             try:
                 while not self.chunks_readed:
                     chunk = await queue.get()
@@ -1279,7 +1288,7 @@ class HTTPClient:
                 await response.aclose()
                 raise
 
-            if not (follow and response.status_code in {301, 302, 303, 307, 308}):
+            if not (follow and response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location")):
                 return response
 
             await response.aclose()
@@ -1373,10 +1382,7 @@ class HTTPClient:
                 response._connection.keep = False
 
         # 3) get Location
-        location = response.headers.get("location")
-        if not location:
-            # No valid redirect target; just return current state (treat as terminal)
-            return current_urlparsed, method, body, transfer_chunked, max_redirects
+        location = response.headers["location"]
 
         # 4) resolve absolute/relative Location correctly
         current_url = current_urlparsed.geturl()

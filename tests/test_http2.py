@@ -4,6 +4,7 @@ import platform
 import ssl
 import sys
 import weakref
+from typing import AsyncIterator
 
 import h2.events
 import h2.settings
@@ -255,6 +256,24 @@ async def test_stream_request_body_h2(http2_serv):
 
 
 @pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("asynchronous", [False, True])
+async def test_h2_empty_upload_iterator(http2_serv: str, asynchronous: bool) -> None:
+    """Empty iterators and empty chunks still end the request stream."""
+
+    async def empty_chunks() -> AsyncIterator[bytes]:
+        yield b""
+        yield b""
+
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+        body = empty_chunks() if asynchronous else iter(())
+        response = await client.post(http2_serv + "/posted", data=body, timeouts=Timeouts(request_timeout=2))
+        assert response.http_version == "2"
+        assert response.status_code == 200
+        assert await response.content() == b""
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(30)
 async def test_get_image_stream_h2(http2_serv):
     """HTTP/2 image download via read_chunks() must produce the same bytes as content()."""
@@ -266,12 +285,14 @@ async def test_get_image_stream_h2(http2_serv):
         assert res.http_version == "2"
         assert res.chunked is True
 
+        res.read_chunks()
         chunks = []
         async for chunk in res.read_chunks():
             assert isinstance(chunk, bytes)
             chunks.append(chunk)
 
         streamed = b"".join(chunks)
+        assert [chunk async for chunk in res.read_chunks()] == []
 
     with open("tests/sample.png", "rb") as f:
         expected = f.read()
@@ -779,6 +800,52 @@ async def test_h2_stream_reset_leaves_client_usable(http2_serv):
         assert exc_info.value.reused_connection is False
         res = await asyncio.wait_for(client.get(http2_serv, verify=False), 5)
         assert await res.text() == "Hello World"
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_h2_stream_reset_after_headers_interrupts_body(http2_serv: str) -> None:
+    """A reset after a partial response wakes its reader and keeps the session usable."""
+    config = Http2Config(max_streams=1)
+    async with aiosonic.HTTPClient(http2=True, http2_config=config, verify_ssl=False) as client:
+        response = await client.get(http2_serv + "/reset-body")
+        assert response.status_code == 200
+        (connection,) = client.connector.pools[":default"].connections.values()
+        session = connection.h2handler
+        chunks = response.read_chunks()
+        assert await anext(chunks) == b"partial body"
+        with pytest.raises(ConnectionDisconnected):
+            await asyncio.wait_for(anext(chunks), 2)
+        with pytest.raises(ConnectionDisconnected):
+            await asyncio.wait_for(response.content(), 2)
+
+        after = await client.get(http2_serv)
+        assert await after.content() == b"Hello World"
+        assert connection.h2handler is session
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize(
+    "abandon, path", [("timeout", "/never-ends"), ("break", "/never-ends"), ("break", "/two-chunks")]
+)
+async def test_h2_body_read_after_an_abandoned_one_raises(http2_serv: str, abandon: str, path: str) -> None:
+    """Reading again an HTTP/2 body whose read was abandoned raises instead of waiting forever."""
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+        response = await client.get(http2_serv + path)
+        if path == "/two-chunks":
+            queued = response._h2_chunk_queue._queue
+            while None not in queued:
+                await asyncio.sleep(0.01)
+            assert len(queued) > 2
+        if abandon == "timeout":
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(response.content(), 0.5)
+        else:
+            async for _ in response.read_chunks():
+                break
+        with pytest.raises(ConnectionDisconnected, match="interrupted"):
+            await asyncio.wait_for(response.content(), 2)
 
 
 @pytest.mark.asyncio
