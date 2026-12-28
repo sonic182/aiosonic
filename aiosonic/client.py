@@ -783,6 +783,28 @@ def _connect_target(
     return http_parser.get_url_parsed(proxy.host), None, proxy_target
 
 
+class _Lease:
+    """A connection used by one request, left alone if the HTTP/2 socket the request used was detached from it."""
+
+    def __init__(self, connection: Connection):
+        self.connection = connection
+        self._handler = connection.h2handler
+
+    @property
+    def detached(self) -> bool:
+        return self._handler is not None and self._handler.detached
+
+    async def __aenter__(self) -> _Lease:
+        await self.connection.__aenter__()
+        return self
+
+    async def __aexit__(self, *exc_info) -> None:
+        if self.detached:
+            self.connection.pool.release(self.connection)
+        else:
+            await self.connection.__aexit__(*exc_info)
+
+
 async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Optional[Proxy]) -> HttpResponse:
     """Acquire a connection and exchange the request over it.
 
@@ -791,12 +813,14 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
     timeouts = spec.timeouts or connector.timeouts
     url_connect, connect_ssl, proxy_target = _connect_target(spec.url, proxy, spec.ssl)
     args = url_connect, spec.verify, connect_ssl, timeouts, spec.http2
-    async with await connector.acquire(*args, proxy_target=proxy_target) as connection:
+    async with _Lease(await connector.acquire(*args, proxy_target=proxy_target)) as lease:
+        connection = lease.connection
         reused = connection.reused
         try:
             return await _exchange(connection, spec, proxy, timeouts)
         except ConnectionDisconnected as exc:
-            connection.close()
+            if not lease.detached:
+                connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
         finally:
             if spec.boundary and isasyncgen(spec.body):

@@ -6,6 +6,7 @@ import sys
 import weakref
 from typing import AsyncIterator
 
+import h2.errors
 import h2.events
 import h2.settings
 import pytest
@@ -14,7 +15,9 @@ import aiosonic
 from aiosonic.connectors import TCPConnector
 from aiosonic.exceptions import ConnectionDisconnected, MissingEvent
 from aiosonic.http2 import Http2Config, Http2Handler
+from aiosonic.pools import PoolConfig
 from aiosonic.timeout import Timeouts
+from tests.h2_server import H2Server
 
 
 # Integration tests with real HTTP2 server
@@ -878,3 +881,120 @@ async def test_h2_stream_aclose_releases_slot(http2_serv):
         res = await client.get(http2_serv, verify=False)
         assert await res.text() == "Hello World"
         assert res.http_version == "2"
+
+
+async def _soon(awaitable):
+    return await asyncio.wait_for(awaitable, 5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_responses_read_late_or_never_leave_the_connection_usable():
+    """More than the connection window in responses nobody reads in time neither stalls nor closes the connection."""
+    config = Http2Config(initial_window_size=16384)
+    async with H2Server(max_streams=1) as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False, http2_config=config) as client:
+            for _ in range(8):
+                late = await _soon(client.get(f"{server.url}/bytes/16000"))
+                await asyncio.sleep(0.01)
+                assert len(await _soon(late.content())) == 16000
+
+                unread = await _soon(client.get(f"{server.url}/bytes/16000"))
+                await asyncio.sleep(0.01)
+                await unread.aclose()
+
+                unfinished = await _soon(client.get(f"{server.url}/bytes/100000"))
+                await unfinished.aclose()
+
+            response = await _soon(client.get(f"{server.url}/bytes/100000"))
+            assert len(await _soon(response.content())) == 100000
+
+        assert server.connections == 1
+        assert [code for _, code in server.resets] == [h2.errors.ErrorCodes.CANCEL] * 8
+        assert len({stream_id for stream_id, _ in server.resets}) == 8
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_unread_bodies_can_be_read_in_any_order():
+    config = Http2Config(initial_window_size=16384)
+    async with H2Server() as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False, http2_config=config) as client:
+            responses = await _soon(asyncio.gather(*(client.get(f"{server.url}/bytes/16000") for _ in range(10))))
+            await asyncio.sleep(0.05)
+            for response in reversed(responses):
+                assert len(await _soon(response.content())) == 16000
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("multiplex", [True, False])
+async def test_h2_request_limit_lets_requests_in_flight_finish(multiplex):
+    """The connection replaced at max_conn_requests serves what it has open without touching the new one."""
+    async with H2Server() as server:
+        connector = TCPConnector({":default": PoolConfig(size=1, max_conn_requests=3)}, http2=multiplex)
+        async with aiosonic.HTTPClient(connector, http2=True, verify_ssl=False) as client:
+
+            async def quick():
+                response = await _soon(client.get(f"{server.url}/bytes/10"))
+                assert len(await _soon(response.content())) == 10
+
+            slow_body = await _soon(client.get(f"{server.url}/hold-body"))
+            waiting = ("/hold-headers", "/hold-reset", "/hold-headers") if multiplex else ()
+            tasks = [asyncio.ensure_future(client.post(server.url + path, data=b"x")) for path in waiting]
+            await _soon(server.received(1 + len(tasks)))
+
+            for _ in range(4):
+                await quick()
+            assert server.connections == 2
+
+            if tasks:
+                tasks[2].cancel()
+                await asyncio.gather(tasks[2], return_exceptions=True)
+            server.release.set()
+            assert await _soon(slow_body.text()) == "first last"
+            if tasks:
+                held = await _soon(tasks[0])
+                assert await _soon(held.text()) == "held"
+                with pytest.raises(ConnectionDisconnected):
+                    await _soon(tasks[1])
+
+            await quick()
+            assert server.connections == 2
+            assert server.paths.count("/hold-body") == 1
+            assert [server.paths.count(path) for path in ("/hold-headers", "/hold-reset")] == (
+                [2, 1] if multiplex else [0, 0]
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("uploading", [True, False])
+async def test_h2_cleanup_closes_detached_connections(uploading):
+    """Closing the client ends every request and body left on a replaced connection, queued ones included."""
+    async with H2Server(max_streams=2 if uploading else 1) as server:
+        connector = TCPConnector({":default": PoolConfig(max_conn_requests=2)}, http2=True)
+        client = aiosonic.HTTPClient(connector, http2=True, verify_ssl=False)
+        await _soon((await _soon(client.get(f"{server.url}/bytes/10"))).content())
+
+        uploads = []
+        if uploading:
+            uploads.append(asyncio.ensure_future(client.post(f"{server.url}/stall", data=b"x" * 200000)))
+        body = asyncio.ensure_future(client.get(f"{server.url}/hold-body"))
+        queued = asyncio.ensure_future(client.post(f"{server.url}/hold-headers", data=b"x"))
+        response = await _soon(body)
+        await _soon(client.get(f"{server.url}/bytes/10"))
+        assert server.connections == 2 and server.open_connections() == 2
+        assert "/hold-headers" not in server.paths
+
+        await client.aclose()
+
+        for pending in (*uploads, queued, response.content()):
+            with pytest.raises(ConnectionDisconnected):
+                await _soon(pending)
+        for _ in range(100):
+            if not server.open_connections():
+                break
+            await asyncio.sleep(0.01)
+        assert server.open_connections() == 0
+        assert {task for task in asyncio.all_tasks() if task is not asyncio.current_task()} <= server.tasks

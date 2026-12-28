@@ -250,6 +250,7 @@ class Connection:
 
         self.reused = self.reuse(urlparsed, verify)
         if not self.reused:
+            self._detach_busy_h2()
             self.close()
 
             if urlparsed.scheme in ("https", "wss"):
@@ -272,6 +273,10 @@ class Connection:
             self.temp_key = key
             self.requests_count = 0
             await self._connection_made()
+
+    def _detach_busy_h2(self) -> None:
+        if self.h2handler and self.h2handler.detach(self.pool.detached_handlers):
+            self.reader = self.writer = self.h2handler = self.h2conn = None
 
     async def _connection_made(self) -> None:
         tls_conn = self.writer.get_extra_info("ssl_object")
