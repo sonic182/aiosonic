@@ -1261,8 +1261,9 @@ class HTTPClient:
         connection (3 attempts at most) if its method is idempotent and its body is not an iterator. Otherwise
         :class:`aiosonic.exceptions.ConnectionDisconnected` is raised.
 
-        A followed redirect that keeps the method sends the body again. A ``multipart`` dict is built again,
-        rewinding the file objects given in it, which are closed when the request ends.
+        A followed redirect that keeps the method sends the body again, also to another origin: ``json``, bytes and
+        ``multipart`` bodies, files included. A ``multipart`` dict is built again, rewinding the file objects given
+        in it, which are closed when the request ends.
         :class:`aiosonic.exceptions.StreamConsumed` is raised if the body is an iterator, or if one of those file
         objects is not seekable.
         """

@@ -4,7 +4,7 @@ from json import dumps as json_dumps
 from ssl import SSLContext
 from typing import AsyncIterator, Dict, NoReturn, Optional, Set, Union
 
-from aiosonic.client import HeadersType, HTTPClient, HttpHeaders, _is_replayable
+from aiosonic.client import _IDEMPOTENT_METHODS, HeadersType, HTTPClient, HttpHeaders, _is_replayable
 from aiosonic.exceptions import (
     ConnectionPoolAcquireTimeout,
     ConnectTimeout,
@@ -12,7 +12,7 @@ from aiosonic.exceptions import (
     SSEParsingError,
     StreamConsumed,
 )
-from aiosonic.http_parser import validate_method
+from aiosonic.http_parser import _BAD_VALUE_RE, validate_method
 from aiosonic.multipart import MultipartFile, MultipartForm
 
 # TYPES
@@ -32,6 +32,11 @@ async def _request_stream(client: HTTPClient, config: RequestConfig, headers: Di
         json=config.json,
         **(config.request_kwargs or {}),
     )
+
+
+def _is_safe_to_repeat(config: RequestConfig) -> bool:
+    """Tell whether the request may be sent again by itself, as its method is idempotent."""
+    return config.method.upper() in _IDEMPOTENT_METHODS
 
 
 def _can_send_again(config: RequestConfig) -> bool:
@@ -120,11 +125,17 @@ class SSEConnection:
             except Exception as e:
                 if not self._config.reconnect:
                     raise SSEConnectionError(f"SSE connection error: {e}")
+                if not (self._closed or _is_safe_to_repeat(self._config)):
+                    self._response = self._connection = None
+                    raise SSEConnectionError(f"SSE connection error: {e}") from e
                 error = e
             if not self._config.reconnect:
                 self._closed = True
                 break
             self._response = self._connection = None
+            if not _is_safe_to_repeat(self._config):
+                self._closed = True
+                break
             await self._wait_retry_delay()
 
     async def _wait_retry_delay(self):
@@ -183,7 +194,8 @@ class SSEConnection:
             elif field == "event":
                 event["event"] = value
             elif field == "id":
-                event["id"] = value
+                if not _BAD_VALUE_RE.search(value):
+                    event["id"] = value
             elif field == "retry":
                 try:
                     event["retry"] = int(value)
@@ -240,8 +252,12 @@ class _ConnectAwaitable:
             except Exception as e:
                 if not self._config.reconnect:
                     raise SSEConnectionError(f"SSE connection failed: {e}")
-                if not (_can_send_again(self._config) or _failed_before_sending(self._config, e)):
-                    _refuse_to_send_again(e)
+                repeatable = _is_safe_to_repeat(self._config)
+                sendable = repeatable and _can_send_again(self._config)
+                if not (sendable or _failed_before_sending(self._config, e)):
+                    if repeatable:
+                        _refuse_to_send_again(e)
+                    raise SSEConnectionError(f"SSE connection failed: {e}") from e
                 await asyncio.sleep(self._config.retry_delay / 1000)
 
     async def __aenter__(self):
@@ -326,7 +342,10 @@ class SSEClient:
             timeouts: Request timeout settings
             follow: Whether to follow redirects
             http2: Whether to use HTTP/2
-            reconnect: Whether to automatically reconnect on connection loss
+            reconnect: Whether to automatically reconnect when the stream ends or is cut. Only requests with an
+                idempotent method (GET, HEAD, OPTIONS, TRACE, PUT, DELETE) are sent again. With any other, like
+                POST, a stream that ends just ends the iteration, a cut one raises ``SSEConnectionError``, and
+                the first connection is retried only while it could not be made
             retry_delay: Delay between reconnection attempts in milliseconds
             json_serializer: Custom JSON serializer function
             keep_connection: Whether to keep the connection open after the SSE stream ends

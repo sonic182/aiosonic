@@ -10,12 +10,13 @@ from typing import AsyncIterator
 
 import h2.errors
 import h2.events
+import h2.exceptions
 import h2.settings
 import pytest
 
 import aiosonic
 from aiosonic.connectors import TCPConnector
-from aiosonic.exceptions import ConnectionDisconnected, MissingEvent
+from aiosonic.exceptions import ConnectionDisconnected, HttpParsingError, MissingEvent
 from aiosonic.http2 import Http2Config, Http2Handler
 from aiosonic.pools import PoolConfig
 from aiosonic.timeout import Timeouts
@@ -817,7 +818,7 @@ async def test_h2_body_read_after_an_abandoned_one_raises(http2_serv: str, aband
             queued = response._h2_chunk_queue._queue
             while None not in queued:
                 await asyncio.sleep(0.01)
-            assert len(queued) > 2
+            assert len(queued) == 2
         if abandon == "timeout":
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(response.content(), 0.5)
@@ -921,6 +922,7 @@ async def test_h2_unread_bodies_can_be_read_in_any_order():
         async with aiosonic.HTTPClient(http2=True, verify_ssl=False, http2_config=config) as client:
             responses = await _soon(asyncio.gather(*(client.get(f"{server.url}/bytes/16000") for _ in range(10))))
             await asyncio.sleep(0.05)
+            assert max(response._h2_chunk_queue.qsize() for response in responses) <= 2
             for response in reversed(responses):
                 assert len(await _soon(response.content())) == 16000
 
@@ -1056,6 +1058,9 @@ async def test_h2_error_while_sending_reaches_the_caller(path):
         async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
             with pytest.raises(ValueError, match="broken body"):
                 await _soon(client.post(server.url + path, data=body()))
+            with pytest.raises(HttpParsingError) as error:
+                await _soon(client.get(server.url + path, headers={"TE": "gzip"}))
+            assert isinstance(error.value.__cause__, h2.exceptions.ProtocolError)
 
 
 @pytest.mark.asyncio
@@ -1090,3 +1095,76 @@ async def test_h2_only_a_peer_that_does_not_read_the_replies_is_disconnected(pat
                 response = await _soon(client.post(server.url + path, data=b"x" * 2_000_000))
                 assert await _soon(response.content()) == b"uploaded"
                 assert server.connections == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("path", ["/early-response", "/early-reset", "/held-upload"])
+async def test_h2_blocked_upload_is_woken(path):
+    """By a reset of its stream, with or without a response, and by a bigger initial window."""
+    async with H2Server() as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            upload = asyncio.ensure_future(client.post(server.url + path, data=b"x" * 200000))
+            await _soon(server.received(1))
+            if path == "/early-reset":
+                with pytest.raises(ConnectionDisconnected):
+                    await _soon(upload)
+                return
+            if path == "/held-upload":
+                await asyncio.sleep(0.05)
+                server.initial_window(2**20)
+            response = await _soon(upload)
+            assert response.status_code == (413 if path == "/early-response" else 200)
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("building", ["works", "fails"])
+async def test_h2_replaced_connection_ends_after_a_response_with_odd_headers(building, mocker):
+    """A header that is not UTF-8 is replaced, and a response that can not be built releases its stream."""
+    async with H2Server() as server:
+        connector = TCPConnector({":default": PoolConfig(max_conn_requests=2)}, http2=True)
+        async with aiosonic.HTTPClient(connector, http2=True, verify_ssl=False) as client:
+
+            async def quick():
+                await _soon((await _soon(client.get(f"{server.url}/bytes/10"))).content())
+
+            await quick()
+            slow = asyncio.ensure_future(client.get(f"{server.url}/queued-open"))
+            await _soon(server.received(2))
+            await quick()
+            await quick()
+            assert server.open_connections() == 2
+
+            if building == "fails":
+                mocker.patch("aiosonic.http2._build_response", side_effect=RuntimeError("broken"))
+                server.answer()
+                with pytest.raises(RuntimeError, match="broken"):
+                    await _soon(slow)
+            else:
+                server.answer()
+                response = await _soon(slow)
+                assert response.headers["x-trace"] == "\ufffd\ufffd"
+                await response.aclose()
+            await _until(lambda: server.open_connections() == 1)
+
+
+@pytest.mark.asyncio
+async def test_h2_reader_ends_quietly_when_the_transport_is_lost(mocker):
+    """Python 3.10 keeps reporting it as open, and raises AttributeError for the size of its write buffer."""
+    mocker.patch("aiosonic.http2.Http2Handler.__init__", lambda self: None)
+    handler = Http2Handler()
+    handler.loop = asyncio.get_event_loop()
+    handler.reader = mocker.MagicMock()
+    handler.reader.read = mocker.AsyncMock(side_effect=[b"data", ConnectionResetError()])
+    handler.h2conn = mocker.MagicMock()
+    handler.h2conn.receive_data.return_value = []
+    handler.h2conn.data_to_send.return_value = bytes(9)
+    handler.writer = writer = mocker.MagicMock()
+    writer.is_closing.return_value = False
+    writer.transport.get_write_buffer_size.side_effect = AttributeError
+
+    await handler.reader_t()
+
+    writer.write.assert_not_called()
+    writer.transport.abort.assert_called_once_with()

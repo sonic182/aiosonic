@@ -205,12 +205,12 @@ async def test_sse_get_with_query_params(sse_serv_params):
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(30)
-async def test_sse_post_reconnection_with_body(sse_serv_post_reconnect):
-    """Test POST request reconnection preserving request body."""
+async def test_sse_put_reconnection_with_body(sse_serv_post_reconnect):
+    """Test PUT request reconnection preserving request body."""
     client = SSEClient()
     sse_conn = await client.connect(
         sse_serv_post_reconnect,
-        method="POST",
+        method="PUT",
         json={"test": "reconnect"},
         reconnect=True,
         retry_delay=100,
@@ -343,7 +343,7 @@ async def test_sse_does_not_send_a_consumed_body_again(failing: str) -> None:
     async with _answering_server(first, stream) as (url, requests):
 
         async def consume() -> None:
-            conn = await SSEClient().connect(url, method="POST", data=body(), retry_delay=20)
+            conn = await SSEClient().connect(url, method="PUT", data=body(), retry_delay=20)
             async for _ in conn:
                 pass
 
@@ -392,3 +392,47 @@ async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocke
 
     assert len(attempts) == 2
     assert b"payload" in requests[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+@pytest.mark.parametrize("ending", ["clean", "cut", "no_answer"])
+async def test_sse_does_not_send_a_post_again(ending) -> None:
+    stream = _stream(b"data: one\n\n", b"0\r\n\r\n" if ending == "clean" else b"")
+    async with _answering_server(b"" if ending == "no_answer" else stream, stream) as (url, requests):
+        events = []
+
+        async def consume() -> None:
+            conn = await SSEClient().connect(url, method="POST", json={"buy": 1}, retry_delay=20)
+            async for event in conn:
+                events.append(event["data"])
+
+        if ending == "clean":
+            await asyncio.wait_for(consume(), 3)
+        else:
+            with pytest.raises(SSEConnectionError) as error:
+                await asyncio.wait_for(consume(), 3)
+            assert error.value.__cause__ is not None
+
+    assert events == ([] if ending == "no_answer" else ["one"])
+    assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_sse_ignores_an_event_id_a_header_can_not_carry() -> None:
+    streams = _stream(b"id: a\x01b\ndata: one\n\n"), _stream(b"data: two\n\n")
+    async with _answering_server(*streams) as (url, requests):
+        events = []
+        async with await SSEClient().connect(url, retry_delay=20) as conn:
+
+            async def consume() -> None:
+                async for event in conn:
+                    events.append((event["id"], event["data"]))
+                    if len(events) == 2:
+                        break
+
+            await asyncio.wait_for(consume(), 3)
+
+    assert events == [(None, "one"), (None, "two")]
+    assert b"Last-Event-ID" not in requests[1]

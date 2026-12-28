@@ -14,12 +14,16 @@ from hyperframe.frame import DataFrame, Frame, PingFrame, RstStreamFrame, Window
 
 
 class H2Server:
-    """Serves ``/bytes/<size>``, ``/hold-headers``, ``/hold-body``, ``/hold-reset``, ``/queued`` and ``/stall``.
+    """Serves ``/bytes/<size>``, ``/hold-headers``, ``/hold-body``, ``/hold-reset``, ``/queued``, ``/queued-open``
+    and ``/stall``.
 
     The ``hold`` paths answer once ``release`` is set, ``/queued`` answers one request per ``answer`` and ``/stall``
     never reads the request body. A reset of an unfinished response is answered with DATA frames, like the ones that
     were already on the way. ``/overflow`` overflows the window of its stream, ``/flood`` sends PINGs without reading
-    the replies and ``/ping-upload`` sends one for each read of the request body, then answers it.
+    the replies and ``/ping-upload`` sends twenty for each frame of the request body, then answers it. ``/held-upload``
+    stops crediting the stream of the request body, which only a bigger initial window lets end. ``/early-response``
+    and ``/early-reset`` reset the stream before the request body ends, with and without a ``413`` response.
+    ``/queued-open`` answers like ``/queued``, with a header that is not UTF-8 and without ending the response.
     """
 
     def __init__(self, max_streams: Optional[int] = None, window: Optional[int] = None):
@@ -56,6 +60,10 @@ class H2Server:
         self.conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: max_streams})
         self.writer.write(self.conn.data_to_send())
 
+    def initial_window(self, size: int) -> None:
+        self.conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: size})
+        self.writer.write(self.conn.data_to_send())
+
     def answer(self) -> None:
         self.queued.pop(0)()
 
@@ -80,7 +88,7 @@ class H2Server:
             conn.increment_flow_control_window(self.window)
         writer.write(conn.data_to_send())
         self.conn, self.writer = conn, writer
-        pending, stalled, pinged, frames = {}, set(), set(), bytearray()
+        pending, stalled, pinged, answered, frames = {}, set(), set(), set(), bytearray()
 
         def flush() -> None:
             for stream_id, body in list(pending.items()):
@@ -112,6 +120,11 @@ class H2Server:
             respond(stream_id, b"held")
             flush()
 
+        def answer_open(stream_id: int) -> None:
+            conn.send_headers(stream_id, [(":status", "200"), ("x-trace", b"\xff\xfe")])
+            conn.send_data(stream_id, b"first ")
+            flush()
+
         async def flood() -> None:
             self._track()
             writer.transport.pause_reading()
@@ -140,6 +153,19 @@ class H2Server:
                 stalled.add(stream_id)
             elif path == "/queued":
                 self.queued.append(lambda: answer(stream_id))
+            elif path == "/queued-open":
+                self.queued.append(lambda: answer_open(stream_id))
+            elif path == "/early-response":
+                stalled.add(stream_id)
+                conn.send_headers(stream_id, [(":status", "413")], end_stream=True)
+                conn.reset_stream(stream_id, 0)
+            elif path == "/early-reset":
+                stalled.add(stream_id)
+                conn.reset_stream(stream_id, 8)
+            elif path == "/held-upload":
+                conn.increment_flow_control_window(2**22)
+                stalled.add(stream_id)
+                answered.add(stream_id)
             elif path == "/overflow":
                 frame = WindowUpdateFrame(stream_id, window_increment=2**31 - 1)
                 writer.write(frame.serialize())
@@ -172,8 +198,9 @@ class H2Server:
                     elif isinstance(event, h2.events.DataReceived) and event.stream_id not in stalled:
                         conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
                         if event.stream_id in pinged:
-                            conn.ping(b"mid-body")
-                    elif isinstance(event, h2.events.StreamEnded) and event.stream_id in pinged:
+                            for _ in range(20):
+                                conn.ping(b"mid-body")
+                    elif isinstance(event, h2.events.StreamEnded) and event.stream_id in pinged | answered:
                         respond(event.stream_id, b"uploaded")
                 flush()
         except (ConnectionError, ssl.SSLError):
