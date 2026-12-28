@@ -1284,7 +1284,7 @@ class HTTPClient:
                 await response.aclose()
                 raise
 
-            if not (follow and response.status_code in {301, 302, 303, 307, 308}):
+            if not (follow and response.status_code in {301, 302, 303, 307, 308} and response.headers.get("location")):
                 return response
 
             await response.aclose()
@@ -1378,10 +1378,7 @@ class HTTPClient:
                 response._connection.keep = False
 
         # 3) get Location
-        location = response.headers.get("location")
-        if not location:
-            # No valid redirect target; just return current state (treat as terminal)
-            return current_urlparsed, method, body, transfer_chunked, max_redirects
+        location = response.headers["location"]
 
         # 4) resolve absolute/relative Location correctly
         current_url = current_urlparsed.geturl()
