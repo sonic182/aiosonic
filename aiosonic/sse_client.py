@@ -5,7 +5,13 @@ from ssl import SSLContext
 from typing import AsyncIterator, Dict, NoReturn, Optional, Set, Union
 
 from aiosonic.client import HeadersType, HTTPClient, HttpHeaders, _is_replayable
-from aiosonic.exceptions import SSEConnectionError, SSEParsingError, StreamConsumed
+from aiosonic.exceptions import (
+    ConnectionPoolAcquireTimeout,
+    ConnectTimeout,
+    SSEConnectionError,
+    SSEParsingError,
+    StreamConsumed,
+)
 from aiosonic.http_parser import validate_method
 from aiosonic.multipart import MultipartFile, MultipartForm
 
@@ -40,6 +46,17 @@ def _can_send_again(config: RequestConfig) -> bool:
     else:
         return _is_replayable(data)
     return all(isinstance(v, str) or isinstance(v, MultipartFile) and v.file_path is not None for v in values)
+
+
+def _failed_before_sending(config: RequestConfig, error: Exception) -> bool:
+    """Tell whether the connection was never made, so the body was not read.
+
+    Not known with ``follow``, as an earlier hop may have read it, and a ``MultipartForm`` is read before connecting.
+    """
+    if (config.request_kwargs or {}).get("follow") or isinstance(config.data, MultipartForm):
+        return False
+    never_made = isinstance(error, (ConnectTimeout, ConnectionPoolAcquireTimeout))
+    return never_made or getattr(error, "before_send", False)
 
 
 def _refuse_to_send_again(error: Optional[BaseException]) -> NoReturn:
@@ -223,7 +240,7 @@ class _ConnectAwaitable:
             except Exception as e:
                 if not self._config.reconnect:
                     raise SSEConnectionError(f"SSE connection failed: {e}")
-                if not _can_send_again(self._config):
+                if not (_can_send_again(self._config) or _failed_before_sending(self._config, e)):
                     _refuse_to_send_again(e)
                 await asyncio.sleep(self._config.retry_delay / 1000)
 

@@ -9,23 +9,27 @@ import h2.connection
 import h2.events
 import h2.exceptions
 import h2.settings
-from hyperframe.frame import DataFrame, Frame, RstStreamFrame
+from hyperframe.frame import DataFrame, Frame, PingFrame, RstStreamFrame, WindowUpdateFrame
 
 
 class H2Server:
-    """Serves ``/bytes/<size>``, ``/hold-headers``, ``/hold-body``, ``/hold-reset`` and ``/stall``.
+    """Serves ``/bytes/<size>``, ``/hold-headers``, ``/hold-body``, ``/hold-reset``, ``/queued`` and ``/stall``.
 
-    The ``hold`` paths answer once ``release`` is set, and ``/stall`` never reads the request body. A reset of an
-    unfinished response is answered with DATA frames, like the ones that were already on the way.
+    The ``hold`` paths answer once ``release`` is set, ``/queued`` answers one request per ``answer`` and ``/stall``
+    never reads the request body. A reset of an unfinished response is answered with DATA frames, like the ones that
+    were already on the way. ``/overflow`` overflows the window of its stream, ``/flood`` sends PINGs without reading
+    the replies and ``/ping-upload`` sends one for each read of the request body, then answers it.
     """
 
-    def __init__(self, max_streams: Optional[int] = None):
+    def __init__(self, max_streams: Optional[int] = None, window: Optional[int] = None):
         self.max_streams = max_streams
+        self.window = window
         self.release = asyncio.Event()
         self.paths: List[str] = []
         self.resets: List[Tuple[int, int]] = []
         self.connections = 0
         self.tasks = set()
+        self.queued: List[Callable[[], None]] = []
 
     async def __aenter__(self) -> "H2Server":
         context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
@@ -44,6 +48,16 @@ class H2Server:
     def open_connections(self) -> int:
         return sum(task.get_coro().__name__ == "_serve" for task in self.tasks)
 
+    def abort(self) -> None:
+        self.writer.transport.abort()
+
+    def limit(self, max_streams: int) -> None:
+        self.conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: max_streams})
+        self.writer.write(self.conn.data_to_send())
+
+    def answer(self) -> None:
+        self.queued.pop(0)()
+
     async def received(self, count: int) -> None:
         while len(self.paths) < count:
             await asyncio.sleep(0.01)
@@ -60,8 +74,12 @@ class H2Server:
         conn.initiate_connection()
         if self.max_streams:
             conn.update_settings({h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: self.max_streams})
+        if self.window:
+            conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self.window})
+            conn.increment_flow_control_window(self.window)
         writer.write(conn.data_to_send())
-        pending, stalled, frames = {}, set(), bytearray()
+        self.conn, self.writer = conn, writer
+        pending, stalled, pinged, frames = {}, set(), set(), bytearray()
 
         def flush() -> None:
             for stream_id, body in list(pending.items()):
@@ -89,6 +107,18 @@ class H2Server:
             conn.send_headers(stream_id, [(":status", "200")])
             pending[stream_id] = body
 
+        def answer(stream_id: int) -> None:
+            respond(stream_id, b"held")
+            flush()
+
+        async def flood() -> None:
+            self._track()
+            writer.transport.pause_reading()
+            pings = PingFrame(0, b"flooding").serialize() * 1000
+            while not writer.is_closing():
+                writer.write(pings)
+                await writer.drain()
+
         def on_request(stream_id: int, path: str) -> None:
             self.paths.append(path)
             if path.startswith("/bytes/"):
@@ -103,6 +133,17 @@ class H2Server:
                 asyncio.ensure_future(later(lambda: conn.reset_stream(stream_id, 2)))
             elif path == "/stall":
                 stalled.add(stream_id)
+            elif path == "/queued":
+                self.queued.append(lambda: answer(stream_id))
+            elif path == "/overflow":
+                frame = WindowUpdateFrame(stream_id, window_increment=2**31 - 1)
+                writer.write(frame.serialize())
+            elif path == "/flood":
+                conn.send_headers(stream_id, [(":status", "200")])
+                writer.write(conn.data_to_send())
+                asyncio.ensure_future(flood())
+            elif path == "/ping-upload":
+                pinged.add(stream_id)
 
         preface = 24
         try:
@@ -125,6 +166,10 @@ class H2Server:
                         on_request(event.stream_id, dict(event.headers)[b":path"].decode())
                     elif isinstance(event, h2.events.DataReceived) and event.stream_id not in stalled:
                         conn.acknowledge_received_data(event.flow_controlled_length, event.stream_id)
+                        if event.stream_id in pinged:
+                            conn.ping(b"mid-body")
+                    elif isinstance(event, h2.events.StreamEnded) and event.stream_id in pinged:
+                        respond(event.stream_id, b"uploaded")
                 flush()
         except (ConnectionError, ssl.SSLError):
             pass

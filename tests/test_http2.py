@@ -2,6 +2,7 @@ import asyncio
 import gc
 import os
 import platform
+import socket
 import ssl
 import sys
 import weakref
@@ -524,13 +525,13 @@ async def test_send_body_waits_for_window_then_sends(mocker):
     """send_body must wait for a non-zero flow-control window before sending data.
 
     The sender must block while the window is 0 and only proceed once
-    _window_updated is set (simulating a WindowUpdated event from the peer).
+    _state_changed is set (simulating a WindowUpdated event from the peer).
     Data must never be sent while the window is exhausted.
     """
     mocker.patch("aiosonic.http2.Http2Handler.__init__", lambda self: None)
     handler = Http2Handler()
     handler.loop = asyncio.get_event_loop()
-    handler._window_updated = asyncio.Event()
+    handler._state_changed = asyncio.Event()
 
     class FakeH2:
         def __init__(self):
@@ -576,7 +577,7 @@ async def test_send_body_waits_for_window_then_sends(mocker):
     async def open_window():
         await asyncio.sleep(0.01)
         fake._window = 65535
-        handler._window_updated.set()
+        handler._state_changed.set()
 
     await asyncio.gather(handler.send_body(stream_id), open_window())
 
@@ -692,31 +693,6 @@ async def test_stream_semaphore_limits_concurrency(mocker):
     handler._stream_sem.release()
     await asyncio.wait_for(task, timeout=1)
     assert released.is_set(), "Second acquire must proceed after release"
-
-
-@pytest.mark.asyncio
-async def test_remote_settings_updates_max_streams(mocker):
-    """RemoteSettingsChanged with MAX_CONCURRENT_STREAMS must update _max_streams and semaphore."""
-    mocker.patch("aiosonic.http2.Http2Handler.__init__", lambda self: None)
-    mocker.patch("aiosonic.http2.Http2Handler.h2conn")
-    handler = Http2Handler()
-    handler.loop = asyncio.get_event_loop()
-    handler.connection = mocker.MagicMock()
-    handler.requests = {}
-    handler._max_streams = 100
-    handler._stream_sem = asyncio.Semaphore(100)
-
-    class FakeSetting:
-        def __init__(self, value):
-            self.new_value = value
-
-    event = h2.events.RemoteSettingsChanged()
-    event.changed_settings = {h2.settings.SettingCodes.MAX_CONCURRENT_STREAMS: FakeSetting(10)}
-
-    await handler.handle_events([event])
-
-    assert handler._max_streams == 10
-    assert handler._stream_sem._value == 10
 
 
 @pytest.mark.asyncio
@@ -1017,3 +993,100 @@ async def test_h2_cleanup_closes_detached_connections(uploading):
             with pytest.raises(ConnectionDisconnected):
                 await _soon(pending)
         await _until(lambda: not server.open_connections() and not _aiosonic_tasks())
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_queued_requests_survive_a_dropped_connection():
+    """Requests waiting for a stream slot are all retried on one new connection."""
+    async with H2Server(max_streams=5) as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+
+            async def get(path):
+                return await (await client.get(server.url + path)).content()
+
+            await _soon(get("/bytes/10"))
+            tasks = [asyncio.ensure_future(get("/hold-headers")) for _ in range(200)]
+            await _soon(server.received(1 + 5))
+            server.abort()
+            server.release.set()
+            assert await _soon(asyncio.gather(*tasks)) == [b"held"] * 200
+        assert server.connections == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_requests_over_the_stream_limits_wait_for_a_slot():
+    """The local limit holds under a higher server one, and a lowered server limit is waited for."""
+    async with H2Server() as server:
+        config = Http2Config(max_streams=4)
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False, http2_config=config) as client:
+
+            async def get(path):
+                return await (await client.get(server.url + path)).content()
+
+            await _soon(get("/bytes/10"))
+            tasks = [asyncio.ensure_future(get("/queued")) for _ in range(8)]
+            await _soon(server.received(5))
+            await asyncio.sleep(0.05)
+            assert len(server.paths) == 5
+
+            (connection,) = client.connector.pools[":default"].connections.values()
+            server.limit(2)
+            await _until(lambda: connection.h2conn.remote_settings.max_concurrent_streams == 2)
+            for _ in tasks:
+                await _until(lambda: server.queued)
+                server.answer()
+            assert await _soon(asyncio.gather(*tasks)) == [b"held"] * 8
+        assert server.connections == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("path", ["/stall", "/bytes/10"])
+async def test_h2_error_while_sending_reaches_the_caller(path):
+    """With or without a response already received."""
+
+    async def body():
+        yield b"partial"
+        await asyncio.sleep(0.05)
+        raise ValueError("broken body")
+
+    async with H2Server() as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            with pytest.raises(ValueError, match="broken body"):
+                await _soon(client.post(server.url + path, data=body()))
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_stream_error_is_answered_with_its_reset():
+    async with H2Server() as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            with pytest.raises(ConnectionDisconnected):
+                await _soon(client.get(server.url + "/overflow"))
+            await _until(lambda: server.resets)
+            assert server.resets == [(1, h2.errors.ErrorCodes.FLOW_CONTROL_ERROR)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("path", ["/flood", "/ping-upload"])
+async def test_h2_only_a_peer_that_does_not_read_the_replies_is_disconnected(path, mocker):
+    """The limit counts unsent replies, not the upload waiting in the same write buffer."""
+    mocker.patch("aiosonic.http2._MAX_UNSENT_REPLIES", 16 * 1024)
+    async with H2Server(window=2**22) as server:
+        server.server.sockets[0].setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            await _soon((await _soon(client.get(f"{server.url}/bytes/10"))).content())
+            (connection,) = client.connector.pools[":default"].connections.values()
+            connection.writer.get_extra_info("socket").setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+            if path == "/flood":
+                response = await _soon(client.get(server.url + path))
+                with pytest.raises(ConnectionDisconnected):
+                    await _soon(response.content())
+            else:
+                response = await _soon(client.post(server.url + path, data=b"x" * 2_000_000))
+                assert await _soon(response.content()) == b"uploaded"
+                assert server.connections == 1

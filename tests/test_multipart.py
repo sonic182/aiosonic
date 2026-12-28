@@ -246,6 +246,32 @@ async def test_followed_redirect_sends_the_multipart_dict_again(
         assert supplied.closed
 
 
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_interrupted_resend_closes_the_multipart_file_object(
+    http_serv: str, mocker: MockerFixture, tmp_path: Path
+) -> None:
+    path = tmp_path / "input.txt"
+    path.write_bytes(b"payload")
+    write = Connection.write
+    sends: List[bytes] = []
+
+    def lose_the_resend(connection: Connection, data: bytes) -> None:
+        if b"payload" in data:
+            sends.append(data)
+            if len(sends) == 2:
+                raise ConnectionDisconnected()
+        write(connection, data)
+
+    mocker.patch.object(Connection, "write", lose_the_resend)
+    with open(path, "rb") as supplied:
+        async with aiosonic.HTTPClient() as client:
+            with pytest.raises(ConnectionDisconnected):
+                await client.post(http_serv + "/redirect?code=307", data={"a": supplied}, multipart=True, follow=True)
+        assert len(sends) == 2
+        assert supplied.closed
+
+
 class _OneShotFile(BytesIO):
     name = "tests/files/bar.txt"
 

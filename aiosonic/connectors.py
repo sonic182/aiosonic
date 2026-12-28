@@ -136,6 +136,7 @@ class TCPConnector:
             raise ConnectTimeout()
         except BaseException as ex:
             self.release(conn)
+            setattr(ex, "before_send", True)
             raise ex
         return conn
 

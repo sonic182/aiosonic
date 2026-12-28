@@ -4,7 +4,7 @@ from typing import AsyncIterator, List, Tuple
 
 import pytest
 
-from aiosonic import HTTPClient, HttpResponse, SSEClient
+from aiosonic import HTTPClient, HttpResponse, SSEClient, connection
 from aiosonic.connectors import TCPConnector
 from aiosonic.exceptions import SSEConnectionError, SSEParsingError, StreamConsumed  # noqa: F401
 from aiosonic.pools import PoolConfig
@@ -368,3 +368,27 @@ async def test_sse_close_ends_the_wait_to_reconnect() -> None:
         assert await asyncio.wait_for(following, 3) is None
 
     assert len(requests) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(10)
+async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocker) -> None:
+    async def body() -> AsyncIterator[bytes]:
+        yield b"payload"
+
+    open_connection = connection.open_connection
+    attempts = []
+
+    async def refuse_once(**kwargs):
+        attempts.append(kwargs)
+        if len(attempts) == 1:
+            raise ConnectionRefusedError()
+        return await open_connection(**kwargs)
+
+    mocker.patch("aiosonic.connection.open_connection", refuse_once)
+    async with _answering_server(_stream(b"data: one\n\n")) as (url, requests):
+        async with await asyncio.wait_for(SSEClient().connect(url, method="POST", data=body(), retry_delay=20), 3):
+            pass
+
+    assert len(attempts) == 2
+    assert b"payload" in requests[0]

@@ -83,8 +83,9 @@ Error handling and reconnection
   are followed after ``retry_delay`` by a new connection, for as long as the server is down. An unfinished event
   is discarded. ``close()`` ends the iteration, also while it waits.
 - A request body that can not be sent again (an iterator, or a multipart file not given by path) is never repeated:
-  :class:`aiosonic.exceptions.SSEConnectionError` is raised where a new connection would be opened, also when the
-  first connection fails.
+  :class:`aiosonic.exceptions.SSEConnectionError` is raised where a new connection would be opened. The first
+  connection is still tried again while it could not be made (refused, DNS failure, connect timeout), as the body was
+  not read, unless ``follow=True`` or the body is a ``MultipartForm``.
 - A reconnection answered with anything but a ``200`` ``text/event-stream`` response raises
   :class:`aiosonic.exceptions.SSEConnectionError`.
 - With reconnection disabled, errors while iterating raise :class:`aiosonic.exceptions.SSEConnectionError`.

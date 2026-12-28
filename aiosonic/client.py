@@ -784,22 +784,24 @@ def _connect_target(
 
 
 class _Lease:
-    """A connection used by one request, left alone if the HTTP/2 socket the request used was detached from it."""
+    """A connection used by one request, left alone if it no longer holds the HTTP/2 socket the request used."""
 
     def __init__(self, connection: Connection):
         self.connection = connection
         self._handler = connection.h2handler
 
     @property
-    def detached(self) -> bool:
-        return self._handler is not None and self._handler.detached
+    def stale(self) -> bool:
+        return self._handler is not None and (
+            self._handler.detached or self.connection.h2handler not in (None, self._handler)
+        )
 
     async def __aenter__(self) -> _Lease:
         await self.connection.__aenter__()
         return self
 
     async def __aexit__(self, *exc_info) -> None:
-        if self.detached:
+        if self.stale:
             self.connection.pool.release(self.connection)
         else:
             await self.connection.__aexit__(*exc_info)
@@ -819,7 +821,7 @@ async def _do_request(spec: _RequestSpec, connector: TCPConnector, proxy: Option
         try:
             return await _exchange(connection, spec, proxy, timeouts)
         except ConnectionDisconnected as exc:
-            if not lease.detached:
+            if not lease.stale:
                 connection.close()
             raise ConnectionDisconnected(*exc.args, reused_connection=reused) from exc
         finally:

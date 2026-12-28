@@ -162,8 +162,8 @@ async def _file_chunks(
     else:
         file_obj = part
     kept = held.get(id(file_obj)) if held else None
-    if kept:
-        kept.sent = False
+    resend = kept is not None and kept.sent
+    owned = owned or resend
 
     pending: Optional[asyncio.Future[bytes]] = None
     try:
@@ -180,6 +180,8 @@ async def _file_chunks(
             yield data
     except BaseException:
         if owned:
+            if resend:
+                kept.sent = False
             if pending is not None and not pending.done():
                 pending.add_done_callback(partial(_close_interrupted, file_obj))
             else:
