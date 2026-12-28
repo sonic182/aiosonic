@@ -93,6 +93,8 @@ Error handling and reconnection
   a cut one raises :class:`aiosonic.exceptions.SSEConnectionError`, chained to its cause.
 - The first connection of any method is retried while it could not be made (refused, DNS failure, connect timeout),
   as nothing was sent, unless ``follow=True`` or the body is a ``MultipartForm``.
+- A custom client passed to ``SSEClient`` must not let connection errors of its own other requests escape from
+  ``request()``, as they can be taken for a failure of this one, which would then be sent again.
 - A reconnection answered with anything but a ``200`` ``text/event-stream`` response raises
   :class:`aiosonic.exceptions.SSEConnectionError`.
 - With reconnection disabled, errors while iterating raise :class:`aiosonic.exceptions.SSEConnectionError`.

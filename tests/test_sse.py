@@ -376,8 +376,10 @@ async def test_sse_close_ends_the_wait_to_reconnect() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(10)
-@pytest.mark.parametrize("failure", [ConnectionRefusedError, asyncio.TimeoutError])
-async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocker, failure) -> None:
+@pytest.mark.parametrize(
+    "failure, asking", [(ConnectionRefusedError, False), (asyncio.TimeoutError, False), (ConnectionRefusedError, True)]
+)
+async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocker, failure, asking) -> None:
     async def body() -> AsyncIterator[bytes]:
         yield b"payload"
 
@@ -390,10 +392,18 @@ async def test_sse_retries_the_first_connection_while_the_body_is_not_read(mocke
             raise failure()
         return await open_connection(**kwargs)
 
+    pending = [asking]
+
+    async def ask_elsewhere_once(*_) -> None:
+        if pending.pop() if pending else False:
+            await HTTPClient().get("http://127.0.0.1:1")
+
     mocker.patch("aiosonic.connection.open_connection", refuse_once)
     async with _answering_server(_stream(b"data: one\n\n")) as (url, requests):
-        async with await asyncio.wait_for(SSEClient().connect(url, method="POST", data=body(), retry_delay=20), 3):
-            pass
+        async with HTTPClient(event_hooks={"request": [ask_elsewhere_once]}) as client:
+            connect = SSEClient(client).connect(url, method="POST", data=body(), retry_delay=20)
+            async with await asyncio.wait_for(connect, 3):
+                pass
 
     assert len(attempts) == 2
     assert b"payload" in requests[0]

@@ -84,7 +84,8 @@ class SSEConnection:
         """Iterate over SSE events, handling reconnection when configured.
 
         Raises:
-            SSEConnectionError: If the stream fails and no new one is opened for it, now or in an earlier iteration.
+            SSEConnectionError: If the stream fails and is not followed by a new one. When that is because the request
+                is not sent again, or with ``reconnect=False``, iterating again raises it again.
         """
         if self._failure is not None:
             raise SSEConnectionError(self._failure)

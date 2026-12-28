@@ -807,7 +807,7 @@ class _Lease:
             await self.connection.__aexit__(*exc_info)
 
 
-def _unmark_before_send(exc: Exception) -> None:
+def _unmark_before_send(exc: BaseException) -> None:
     """Drop the mark of another request, made by application code, from an error raised after connecting."""
     if getattr(exc, "before_send", False):
         setattr(exc, "before_send", False)
@@ -1279,7 +1279,7 @@ class HTTPClient:
         ``multipart`` bodies, files included. A ``multipart`` dict is built again, rewinding the file objects given
         in it, which are closed when the request ends.
         :class:`aiosonic.exceptions.StreamConsumed` is raised if the body is an iterator, or if one of those file
-        objects is not seekable. A ``307``/``308`` from https to http sends that body, files included, unencrypted.
+        objects is not seekable. Such a redirect from https to http sends that body, files included, unencrypted.
         """
         http_parser.validate_method(method)
         follow = follow if follow is not None else self.follow
@@ -1351,7 +1351,8 @@ class HTTPClient:
                     await self._run_hooks("response", response)
                     if self.handle_cookies:
                         self._save_new_cookies(str(spec.url.hostname), response, https=spec.url.scheme == "https")
-                except BaseException:
+                except BaseException as exc:
+                    _unmark_before_send(exc)
                     await response.aclose()
                     raise
 
@@ -1417,14 +1418,10 @@ class HTTPClient:
             await response.aclose()
 
     async def _run_hooks(self, name: str, *args):
-        try:
-            for hook in self.event_hooks[name]:
-                result = hook(*args)
-                if isawaitable(result):
-                    await result
-        except Exception as exc:
-            _unmark_before_send(exc)
-            raise
+        for hook in self.event_hooks[name]:
+            result = hook(*args)
+            if isawaitable(result):
+                await result
 
     async def aclose(self):
         """Close the connections of the connector.
