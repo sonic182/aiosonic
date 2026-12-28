@@ -270,6 +270,7 @@ class Connection:
                 self.reader, self.writer = await open_connection(**dns_info_copy, ssl=ssl_context)
 
             self.temp_key = key
+            self.requests_count = 0
             await self._connection_made()
 
     async def _connection_made(self) -> None:
@@ -363,7 +364,7 @@ class Connection:
     def __max_cons_made(self):
         if self.pool.conf.max_conn_requests is None:
             return True
-        return self.requests_count <= self.pool.conf.max_conn_requests
+        return self.requests_count < self.pool.conf.max_conn_requests
 
     async def __aenter__(self):
         """Get connection from pool."""
