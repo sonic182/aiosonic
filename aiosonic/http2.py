@@ -2,7 +2,7 @@ from __future__ import annotations
 import asyncio
 from contextlib import suppress
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterator, List, Optional, Set, Union
+from typing import TYPE_CHECKING, AsyncIterator, Dict, Iterable, Iterator, List, Optional, Set, Tuple, Union
 
 import h2.errors
 import h2.events
@@ -18,6 +18,7 @@ dlogger = get_debug_logger()
 _RST_STREAM_FRAME_TYPE = 3
 _MAX_UNSENT_REPLIES = 1024 * 1024
 _MERGED_CHUNK_SIZE = 16 * 1024
+_MAX_WINDOW_SIZE = 2**31 - 1
 
 
 @dataclass(frozen=True, eq=True)
@@ -32,7 +33,7 @@ class Http2Config:
 
     initial_window_size: int = field(
         default=2**22,  # 4 MiB
-        metadata={"description": "Flow-control window (bytes) advertised for the connection and new streams"},
+        metadata={"description": "Flow-control window (bytes) of new streams, advertised as 1 or 2 bytes more"},
     )
     max_streams: int = field(
         default=100,
@@ -47,11 +48,13 @@ class Http2Config:
         """
         return hash((self.initial_window_size, self.max_streams))
 
+
 IGNORED_EVENTS = tuple(
     evt
     for evt in (
         getattr(h2.events, "PriorityUpdated", None),
         getattr(h2.events, "UnknownFrameReceived", None),
+        h2.events.PingAckReceived,
         getattr(h2.events, "AlternativeServiceAvailable", None),
         getattr(h2.events, "PushPromiseReceived", None),
         getattr(h2.events, "PushedStreamReset", None),
@@ -100,6 +103,17 @@ def _drop_stream_resets(data: bytes) -> bytes:
             kept += data[start:end]
         start = end
     return bytes(kept)
+
+
+def _declared_length(
+    request_headers: Iterable[Tuple[str, str]], response_headers: Iterable[Tuple[bytes, bytes]]
+) -> Optional[int]:
+    """Body size declared by a final response, or None when it does not tell where the body ends."""
+    response = dict(response_headers)
+    if dict(request_headers).get(":method", "").upper() == "HEAD" or response.get(b":status") in (b"204", b"304"):
+        return None
+    length = response.get(b"content-length")
+    return None if length is None else int(length)
 
 
 class _ChunkQueue(asyncio.Queue):
@@ -166,10 +180,8 @@ class Http2Handler(object):
 
         self.loop = asyncio.get_event_loop()
         h2conn.initiate_connection()
-        h2conn.update_settings(
-            {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self.http2_config.initial_window_size}
-        )
-        h2conn.increment_flow_control_window(self.http2_config.initial_window_size)
+        h2conn.update_settings({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: self._stream_window_size()})
+        h2conn.increment_flow_control_window(_MAX_WINDOW_SIZE - 65535)
 
         self.requests: Dict[int, dict] = {}
         self._released: List[int] = []
@@ -334,15 +346,23 @@ class Http2Handler(object):
         def flow_cb(length: int):
             nonlocal consumed
             consumed += length
-            if consumed >= self._window_update_size():
-                self._credit(consumed, stream_id)
+            step = self._window_update_size()
+            if consumed >= step:
+                self._credit(consumed - consumed % step, stream_id)
                 self._flush()
-                consumed = 0
+                consumed %= step
 
         return flow_cb
 
+    def _stream_window_size(self) -> int:
+        """Odd, and from a window of 8 bytes grown in even steps, so that a body of an even size never fills it.
+
+        A Node server that has no window left when its body ends resets the stream without ``END_STREAM``.
+        """
+        return min((self.http2_config.initial_window_size + 1) | 1, _MAX_WINDOW_SIZE)
+
     def _window_update_size(self) -> int:
-        return self.http2_config.initial_window_size // 4
+        return max(self.http2_config.initial_window_size // 4 & ~1, 1)
 
     def _credit(self, length: int, stream_id: Optional[int] = None) -> None:
         if length:
@@ -571,6 +591,8 @@ class Http2Handler(object):
             return
 
         self._credit(event.flow_controlled_length - len(event.data), event.stream_id)
+        if req.get("body_left") is not None:
+            req["body_left"] -= len(event.data)
         if event.data:
             req["chunk_queue"].put_nowait(bytes(event.data))
             dlogger.debug(f"queued {len(event.data)} bytes for stream {event.stream_id}")
@@ -581,6 +603,7 @@ class Http2Handler(object):
             dlogger.debug("response for unknown stream %s", event.stream_id)
             return
 
+        req["body_left"] = _declared_length(req.get("headers", ()), event.headers)
         req["headers"] = event.headers
         if not req["future"].done():
             req["future"].set_result(None)
@@ -604,6 +627,8 @@ class Http2Handler(object):
         req["reset"] = True
         if not req["future"].done():
             req["future"].set_exception(ConnectionDisconnected())
+        elif event.error_code == h2.errors.ErrorCodes.NO_ERROR and req.get("body_left") == 0:
+            req["chunk_queue"].put_nowait(None)
         else:
             req["chunk_queue"].put_nowait(ConnectionDisconnected())
 

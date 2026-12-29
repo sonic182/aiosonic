@@ -13,6 +13,7 @@ import h2.events
 import h2.exceptions
 import h2.settings
 import pytest
+from hyperframe.frame import PingFrame
 
 import aiosonic
 from aiosonic.connectors import TCPConnector
@@ -429,9 +430,9 @@ async def test_h2_handler_init_enlarges_flow_control_window(mocker):
     await asyncio.sleep(0)  # let the fire-and-forget reader/drain tasks run once
 
     connection.h2conn.update_settings.assert_called_once_with(
-        {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: defaults.initial_window_size}
+        {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: defaults.initial_window_size + 1}
     )
-    connection.h2conn.increment_flow_control_window.assert_called_once_with(defaults.initial_window_size)
+    connection.h2conn.increment_flow_control_window.assert_called_once_with(2**31 - 1 - 65535)
     assert handler._max_streams == defaults.max_streams
     assert handler._stream_sem._value == defaults.max_streams
 
@@ -452,10 +453,8 @@ async def test_h2_handler_init_uses_custom_http2_config(mocker):
     handler = Http2Handler(connection, custom)
     await asyncio.sleep(0)
 
-    connection.h2conn.update_settings.assert_called_once_with(
-        {h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 123}
-    )
-    connection.h2conn.increment_flow_control_window.assert_called_once_with(123)
+    connection.h2conn.update_settings.assert_called_once_with({h2.settings.SettingCodes.INITIAL_WINDOW_SIZE: 125})
+    connection.h2conn.increment_flow_control_window.assert_called_once_with(2**31 - 1 - 65535)
     assert handler._max_streams == 5
     assert handler._stream_sem._value == 5
 
@@ -1168,3 +1167,74 @@ async def test_h2_reader_ends_quietly_when_the_transport_is_lost(mocker):
 
     writer.write.assert_not_called()
     writer.transport.abort.assert_called_once_with()
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize("streams,size", [(1, 4 * 2**20), (1, 5 * 2**20), (16, 2**20)])
+async def test_h2_bodies_filling_a_window_are_not_reset_by_node(http2_serv, streams, size):
+    async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+
+        async def download():
+            response = await _soon(client.get(f"{http2_serv}/drain/{size}"))
+            await asyncio.sleep(0.2)
+            return len(await _soon(response.content()))
+
+        assert await asyncio.gather(*(download() for _ in range(streams))) == [size] * streams
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+async def test_h2_unsolicited_ping_ack_is_ignored():
+    async with H2Server() as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            await _soon(client.get(f"{server.url}/bytes/10"))
+            server.writer.write(PingFrame(0, b"12345678", flags=["ACK"]).serialize())
+            response = await _soon(client.get(f"{server.url}/bytes/10"))
+            assert len(await _soon(response.content())) == 10
+        assert server.connections == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.timeout(30)
+@pytest.mark.parametrize(
+    "path,complete", [("reset-after/100", True), ("reset-after/99", False), ("cancel-after/100", False)]
+)
+async def test_h2_reset_without_error_ends_only_a_complete_body(path, complete):
+    async with H2Server(max_streams=1) as server:
+        async with aiosonic.HTTPClient(http2=True, verify_ssl=False) as client:
+            for _ in range(2):
+                response = await _soon(client.get(f"{server.url}/{path}"))
+                await asyncio.sleep(0.05)
+                if complete:
+                    assert await _soon(response.content()) == b"a" * 100
+                else:
+                    with pytest.raises(ConnectionDisconnected):
+                        await _soon(response.content())
+            await _soon((await _soon(client.get(f"{server.url}/bytes/10"))).content())
+            connection = next(iter(client.connector.pools[":default"].connections.values()))
+            assert not connection.h2handler.requests
+        assert server.connections == 1
+        assert not server.resets
+
+
+@pytest.mark.asyncio
+async def test_h2_stream_credits_are_even(mocker):
+    connection = mocker.MagicMock()
+    connection.h2conn = mocker.MagicMock()
+    connection.writer.drain = mocker.AsyncMock()
+    connection.reader.read = mocker.AsyncMock(return_value=b"")
+    handler = Http2Handler(connection, Http2Config(initial_window_size=100))
+    lengths = [1, 3, 25, 7, 99, 101]
+
+    flow_cb = handler._make_flow_cb(1)
+    for length in lengths:
+        flow_cb(length)
+
+    calls = connection.h2conn.increment_flow_control_window.call_args_list
+    credits = [call.args[0] for call in calls if call.args[1:] == (1,)]
+    assert credits and not any(credit % 2 for credit in credits)
+    assert 0 <= sum(lengths) - sum(credits) < 100 // 4
+
+    handler.cleanup()
+    await asyncio.sleep(0)

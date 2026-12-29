@@ -7,7 +7,22 @@ const key = readFileSync('tests/files/certs/server.key');
 
 var myArgs = process.argv.slice(2);
 
+async function writeAndDrain(size, stream) {
+  stream.respond({ ':status': 200 });
+  const chunk = Buffer.alloc(16384, 'a');
+  for (let left = size; left > 0; left -= chunk.length) {
+    if (!stream.write(chunk.subarray(0, left))) {
+      await new Promise((resolve) => stream.once('drain', resolve));
+    }
+  }
+  stream.end();
+}
+
+
 function onRequest(req, res) {
+  if (req.url.startsWith('/drain/')) {
+    return writeAndDrain(Number(req.url.slice(7)), req.stream);
+  }
   switch(req.url) {
     case '/sample.png':
     streamFile("sample.png", res);
