@@ -338,7 +338,7 @@ version = "2026.10.18"
 description = "Python package for providing Mozilla's CA Bundle."
 optional = false
 python-versions = ">=3.7"
-groups = ["dev", "docs", "test"]
+groups = ["docs", "test"]
 files = [
     {file = "certifi-2026.10.18-py3-none-any.whl", hash = "sha256:73191c47aaa79da394e8fee2dbc2ec827432cab56311122c9e47abf79e390f62"},
     {file = "certifi-2026.10.18.tar.gz", hash = "sha256:b9995d97b64d0431a5af837d8ca8cd6238104d1f319f04bd93ea43124d6c861e"},
@@ -2427,34 +2427,38 @@ test = ["aiohttp (>=3.10.5)", "flake8 (>=6.1,<7.0)", "mypy (>=0.800)", "psutil",
 
 [[package]]
 name = "winloop"
-version = "0.7.1"
+version = "0.8.4"
 description = "Windows version of uvloop"
 optional = false
-python-versions = ">=3.8.0"
+python-versions = ">=3.9.0"
 groups = ["test"]
 markers = "sys_platform == \"win32\""
 files = [
-    {file = "winloop-0.7.1-cp310-cp310-win_amd64.whl", hash = "sha256:c94f574049aa1b35e8c6babe805f9c5bc73e7d3752b6a7696f0403cec98108a4"},
-    {file = "winloop-0.7.1-cp310-cp310-win_arm64.whl", hash = "sha256:9089b64e6afd297716290671852bf6ec0b70bef2a336613765271fe85832a256"},
-    {file = "winloop-0.7.1-cp311-cp311-win_amd64.whl", hash = "sha256:19154f8be70bc9ce9455a9ca26d8ecd48cc6cf432b7ccbf57238c84db29ba53a"},
-    {file = "winloop-0.7.1-cp311-cp311-win_arm64.whl", hash = "sha256:ae1808cfbc608e92577cef81131674d93efed548090995760fd1cd721aa50dbb"},
-    {file = "winloop-0.7.1-cp312-cp312-win_amd64.whl", hash = "sha256:9bb416a2f0fee52dcdda3137358c56b48bfb63c443e11232d4c04353b56d39b0"},
-    {file = "winloop-0.7.1-cp312-cp312-win_arm64.whl", hash = "sha256:6f2f90622542382bf9304b5ec9d252102f444bc3b445e24515250d7c62d62702"},
-    {file = "winloop-0.7.1-cp313-cp313-win_amd64.whl", hash = "sha256:0aa944cb845ba5d6420fe53733feb3fb474600b298202ec2bd7cb03f46502331"},
-    {file = "winloop-0.7.1-cp313-cp313-win_arm64.whl", hash = "sha256:20464fde92ecbcda14a590d4d88275abf19eca99ed3ae787e0dee1e054be51d5"},
-    {file = "winloop-0.7.1-cp314-cp314-win_amd64.whl", hash = "sha256:86a78413b3ae9c6d6c5f9cc0a16a0ab7c48040df7952321f095b8b9b72ec653d"},
-    {file = "winloop-0.7.1-cp314-cp314-win_arm64.whl", hash = "sha256:db04854c148a1ead62cbf63394d320dbb4c14fe7d33738012deb3ad5ecf41eef"},
-    {file = "winloop-0.7.1-cp314-cp314t-win_amd64.whl", hash = "sha256:d1d3cf643c6f652aa3be42168df90d086508853fc40c58b3d1b3397577ffa667"},
-    {file = "winloop-0.7.1-cp314-cp314t-win_arm64.whl", hash = "sha256:2c6c1306da9b998e167930f9b0f7f8e3e6c9c75f6a666277a53ad9fa3afa694c"},
-    {file = "winloop-0.7.1-cp39-cp39-win_amd64.whl", hash = "sha256:a34fd0d7b081fe975d70af6cf7ed2c448066d4fc460c5a3686e20382cd6efc0f"},
-    {file = "winloop-0.7.1-cp39-cp39-win_arm64.whl", hash = "sha256:64fad5fe179ae5a35f9316f96b358979d8deaca2171d81eca48d6f95d677745e"},
-    {file = "winloop-0.7.1.tar.gz", hash = "sha256:2ea92f36493477427ca3c7f4cb84a45f47f5feb3559dfe4b660d8e8068171a47"},
+    {file = "winloop-0.8.4-cp310-cp310-win_amd64.whl", hash = "sha256:e5cd893e51023db1065a22558031e736ffe8b2dc0ea86ddb6a86c68b3db0315f"},
+    {file = "winloop-0.8.4-cp310-cp310-win_arm64.whl", hash = "sha256:311d0a18a28d43a37d97455d6e3bd0d34cf8bcc3453ddf6d8c47a6c78acea631"},
+    {file = "winloop-0.8.4-cp311-cp311-win_amd64.whl", hash = "sha256:b04d6b2677cb20c1dd3919cf7c7071233e38fe029cfed5466ba7050ce406983d"},
+    {file = "winloop-0.8.4-cp311-cp311-win_arm64.whl", hash = "sha256:ab3e113773a943cbafd0d8a1ad1cab06a7fa6c79f7c36f67326ea6425add6d7a"},
+    {file = "winloop-0.8.4-cp312-cp312-win_amd64.whl", hash = "sha256:ea8c3251d3ae9650bfaa158ef0df03400aa823f1c87100a478e2b1c7da629009"},
+    {file = "winloop-0.8.4-cp312-cp312-win_arm64.whl", hash = "sha256:60bc7e8515d381a07ea198f320dd1c7c0068777428094d7c24dc1fe729c49f5b"},
+    {file = "winloop-0.8.4-cp313-cp313-win_amd64.whl", hash = "sha256:1d83f606225bc7fb5931633a99e24bdea0fc4246dfae9e1ffa0dac58fefd767b"},
+    {file = "winloop-0.8.4-cp313-cp313-win_arm64.whl", hash = "sha256:524e280779fe57c3612b4e0dfdcfd6376938c0cdb0ac429b4cb9928ae502c5de"},
+    {file = "winloop-0.8.4-cp314-cp314-win_amd64.whl", hash = "sha256:83e5bd6d4d7133d0ceee6e7356b4115adc756923dfaba7e66a305d51de724cbb"},
+    {file = "winloop-0.8.4-cp314-cp314-win_arm64.whl", hash = "sha256:b84852007ec826e12e25af7a6f079aab414e4f1060f0097b0f20ceb18789bcbc"},
+    {file = "winloop-0.8.4-cp314-cp314t-win_amd64.whl", hash = "sha256:5f069bc5f94a4d8a6b0f75882bde3eb4f5dc6805384bc87bc512c7ab50e6a012"},
+    {file = "winloop-0.8.4-cp314-cp314t-win_arm64.whl", hash = "sha256:b841e268c10924206eba5c6426f938af33d19c9a49ca81078cbb536faa69d835"},
+    {file = "winloop-0.8.4-cp315-cp315-win_amd64.whl", hash = "sha256:3e80e3ef964b3e4b603a8aa36ac6cd535a4a5b52be03585e2cb11b8fced851fa"},
+    {file = "winloop-0.8.4-cp315-cp315-win_arm64.whl", hash = "sha256:5ed64bd7a817159861259119023903b21bce1a818ab8df1d6d8d6721e83512b7"},
+    {file = "winloop-0.8.4-cp315-cp315t-win_amd64.whl", hash = "sha256:6b384746c93e2971120fd3f0d2cfbb38cc6b26d1273f5aaa13edf613b0042294"},
+    {file = "winloop-0.8.4-cp315-cp315t-win_arm64.whl", hash = "sha256:cfd35ba459d540d68d38f001cf3f3cccbf9cad503793ecd7b35990d8780f1c14"},
+    {file = "winloop-0.8.4-cp39-cp39-win_amd64.whl", hash = "sha256:57f37f2619534096db9806baee99658003ce027300b4aebc56d009893c05d7c2"},
+    {file = "winloop-0.8.4-cp39-cp39-win_arm64.whl", hash = "sha256:0aeda0d0afbb97c90b4b3bc6d9a75b4d99ff9493e0a0b924f89ba6defe247871"},
+    {file = "winloop-0.8.4.tar.gz", hash = "sha256:16687656426839b025ac4d36d1167ea81340dfccb56ca27d504fb7916d6fedbb"},
 ]
 
 [package.extras]
-dev = ["Cython (==3.3.0)", "packaging", "setuptools (>=60)"]
+dev = ["Cython (==3.3.1)", "packaging", "setuptools (>=60)"]
 docs = ["Sphinx (>=4.1.2,<9.2.0)", "sphinx_rtd_theme (>=0.5.2,<3.2.0)", "sphinxcontrib-asyncio (>=0.3.0,<0.4.0)"]
-test = ["aiohttp (>=3.10.5)", "flake8 (>=5,<8)", "mypy (>=0.800)", "psutil", "pyOpenSSL (>=23.0,<26.5)", "pycodestyle (>=2.9,<2.15)"]
+test = ["aiohttp (>=3.10.5)", "flake8 (>=5,<8)", "mypy (>=0.800)", "psutil", "pyOpenSSL (>=23.0,<26.5)", "pycodestyle (>=2.9,<2.16)"]
 
 [[package]]
 name = "yarl"
@@ -2612,4 +2616,4 @@ propcache = ">=0.2.1"
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10.0"
-content-hash = "41d6ee77bdc50447fad6925b3ba38600f188600ed6c43ae9d2f1172c5245ee9c"
+content-hash = "a073008a22366d6bc37b6c80683bb99ba9fd17e6763228ef447be9310b5fee80"
